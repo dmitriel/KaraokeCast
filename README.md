@@ -70,3 +70,8 @@ The phone can also run a hotspot that the Chromecast joins.
   Use the app for personal use, and only with content you have the right to use.
 - YouTube changes often. When extraction breaks, update `NewPipeExtractor` in `app/build.gradle.kts`.
 - NewPipeExtractor is licensed under GPL-3.0, so a distributed build of this app must be GPL-3.0 too.
+
+## License
+KaraokeCast is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version. See [LICENSE](LICENSE).
