@@ -49,7 +49,11 @@ Requirements: JDK 17+ and the Android SDK (platform 35, build-tools 35.0.0).
 ```bash
 ./gradlew assembleDebug
 ```
-The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. Install it with `adb install` or by
+The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+
+**Prebuilt APKs:** every push to `main` is built by GitHub Actions. Download the APK from the run's
+*Artifacts* section on the Actions tab. Pushing a tag like `v1.0` also publishes a GitHub Release with
+the APK attached. Install it with `adb install` or by
 copying it to the phone. minSdk is 26 (Android 8). The phone and the Chromecast must be on the same Wi-Fi.
 The phone can also run a hotspot that the Chromecast joins.
 
