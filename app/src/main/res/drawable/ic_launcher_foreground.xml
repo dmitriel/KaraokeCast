@@ -1,0 +1,12 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- microphone -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M54,30a9,9 0,0 1,9 9v14a9,9 0,0 1,-18 0V39a9,9 0,0 1,9 -9z"/>
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M39,51h4a11,11 0,0 0,22 0h4a15,15 0,0 1,-13 14.9V72h7v4H45v-4h7v-6.1A15,15 0,0 1,39 51z"/>
+    <!-- cast waves -->
+    <path android:fillColor="#FFD54F"
+        android:pathData="M70,66a8,8 0,0 1,8 8h-3a5,5 0,0 0,-5 -5zM70,60a14,14 0,0 1,14 14h-3a11,11 0,0 0,-11 -11z"/>
+</vector>

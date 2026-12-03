@@ -1,0 +1,78 @@
+package com.karaokecast.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** Everything the mixer needs. Gains are in dB, balance is -1 (left) .. +1 (right). */
+data class MixSettings(
+    val micEnabled: Boolean = false,
+    val micGainDb: Float = 6f,
+    val micBalance: Float = 0f,
+    val micEcho: Float = 0.2f,
+    val videoGainDb: Float = 0f,
+    val videoBalance: Float = 0f,
+    /** Shift of the phone's music audio relative to the TV picture (Cast only). + = music later. */
+    val syncOffsetMs: Int = 0,
+) {
+    companion object {
+        const val MIC_MIN_DB = -20f
+        const val MIC_MAX_DB = 30f
+        const val VIDEO_MIN_DB = -30f
+        const val VIDEO_MAX_DB = 12f
+        const val SYNC_MAX_MS = 1500
+    }
+}
+
+data class AppSettings(
+    val maxHeight: Int = 720,
+    val warnSizeMb: Int = 500,
+)
+
+object Prefs {
+    private lateinit var sp: SharedPreferences
+    private val _mix = MutableStateFlow(MixSettings())
+    val mix: StateFlow<MixSettings> = _mix.asStateFlow()
+    private val _app = MutableStateFlow(AppSettings())
+    val app: StateFlow<AppSettings> = _app.asStateFlow()
+
+    fun init(ctx: Context) {
+        sp = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val d = MixSettings()
+        _mix.value = MixSettings(
+            micEnabled = false, // never auto-open the mic on launch
+            micGainDb = sp.getFloat("micGainDb", d.micGainDb),
+            micBalance = sp.getFloat("micBalance", d.micBalance),
+            micEcho = sp.getFloat("micEcho", d.micEcho),
+            videoGainDb = sp.getFloat("videoGainDb", d.videoGainDb),
+            videoBalance = sp.getFloat("videoBalance", d.videoBalance),
+            syncOffsetMs = sp.getInt("syncOffsetMs", d.syncOffsetMs),
+        )
+        val a = AppSettings()
+        _app.value = AppSettings(
+            maxHeight = sp.getInt("maxHeight", a.maxHeight),
+            warnSizeMb = sp.getInt("warnSizeMb", a.warnSizeMb),
+        )
+    }
+
+    fun updateMix(f: (MixSettings) -> MixSettings) {
+        val m = f(_mix.value)
+        _mix.value = m
+        sp.edit()
+            .putFloat("micGainDb", m.micGainDb)
+            .putFloat("micBalance", m.micBalance)
+            .putFloat("micEcho", m.micEcho)
+            .putFloat("videoGainDb", m.videoGainDb)
+            .putFloat("videoBalance", m.videoBalance)
+            .putInt("syncOffsetMs", m.syncOffsetMs)
+            .apply()
+    }
+
+    fun updateApp(f: (AppSettings) -> AppSettings) {
+        val a = f(_app.value)
+        _app.value = a
+        sp.edit().putInt("maxHeight", a.maxHeight).putInt("warnSizeMb", a.warnSizeMb).apply()
+    }
+}

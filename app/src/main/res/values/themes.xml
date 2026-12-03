@@ -1,0 +1,10 @@
+<resources>
+    <!-- AppCompat parent is required by the Cast/MediaRouter device picker dialog -->
+    <style name="Theme.KaraokeCast" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">#E040FB</item>
+        <item name="colorAccent">#E040FB</item>
+        <item name="android:windowBackground">#121018</item>
+        <item name="android:statusBarColor">#121018</item>
+        <item name="android:navigationBarColor">#121018</item>
+    </style>
+</resources>
