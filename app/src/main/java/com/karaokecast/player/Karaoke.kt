@@ -35,7 +35,14 @@ import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import com.google.android.gms.common.images.WebImage
 import com.karaokecast.audio.Dsp
 import com.karaokecast.audio.GainBalanceAudioProcessor
-import com.karaokecast.audio.MicMonitor
+import com.karaokecast.audio.AudioDev
+import com.karaokecast.audio.AudioDevices
+import com.karaokecast.audio.LiveMixer
+import com.karaokecast.audio.MixPlan
+import com.karaokecast.data.RoutingSettings
+import android.media.AudioDeviceInfo
+import kotlinx.coroutines.flow.combine
+import java.util.concurrent.Executors
 import com.karaokecast.data.MixSettings
 import com.karaokecast.data.Prefs
 import com.karaokecast.download.Downloads
@@ -88,7 +95,7 @@ object Karaoke {
     lateinit var exo: ExoPlayer
         private set
     private val processor = GainBalanceAudioProcessor()
-    lateinit var mic: MicMonitor
+    lateinit var mic: LiveMixer
         private set
 
     private val scope = MainScope()
@@ -117,20 +124,8 @@ object Karaoke {
 
     fun init(ctx: Context) {
         appCtx = ctx.applicationContext
-        mic = MicMonitor(appCtx)
-        val renderers = object : DefaultRenderersFactory(appCtx) {
-            override fun buildAudioSink(
-                context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean,
-            ): AudioSink = DefaultAudioSink.Builder(context)
-                .setAudioProcessors(arrayOf(processor))
-                .build()
-        }
-        exo = ExoPlayer.Builder(appCtx, renderers)
-            .setAudioAttributes(
-                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
-                false,
-            )
-            .build()
+        mic = LiveMixer(appCtx)
+        exo = newPlayer(processor)
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED && !isCasting()) {
@@ -159,7 +154,11 @@ object Karaoke {
             }
         })
 
-        scope.launch { Prefs.mix.collect { applyMix(it) } }
+        scope.launch {
+            combine(Prefs.mix, Prefs.routing, AudioDevices.inputs, AudioDevices.outputs) { m, r, i, o ->
+                Route(m, r, i, o)
+            }.collect { applyRouting(it.mix, it.routing, it.inputs, it.outputs) }
+        }
         scope.launch {
             while (isActive) {
                 tick()
@@ -176,23 +175,157 @@ object Karaoke {
 
     // ---------------------------------------------------------------- mixer
 
-    private fun applyMix(m: MixSettings) {
-        processor.gain = Dsp.dbToLinear(m.videoGainDb)
-        processor.balance = m.videoBalance
-        mic.gain = Dsp.dbToLinear(m.micGainDb)
-        mic.balance = m.micBalance
-        mic.echo = m.micEcho
-        val canRecord = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        val wantMic = m.micEnabled && canRecord
-        if (wantMic != micWanted) {
-            micWanted = wantMic
-            if (wantMic) mic.start() else mic.stop()
-            PlaybackService.refresh(appCtx)
+    private class Route(val mix: MixSettings, val routing: RoutingSettings, val inputs: List<AudioDev>, val outputs: List<AudioDev>)
+
+    /** Mixer restarts can block for a moment (e.g. Bluetooth mic connecting), so they run off the UI thread. */
+    private val mixerExec = Executors.newSingleThreadExecutor()
+    private var micWanted = false
+    private var primaryKey: String? = "unset"
+    /** Extra music delay of the output the main player feeds (its "zero" for the other outputs). */
+    private var primaryDelayMs = 0
+    private val auxPlayers = LinkedHashMap<String, AuxPlayer>()
+
+    private fun newPlayer(proc: GainBalanceAudioProcessor): ExoPlayer {
+        val renderers = object : DefaultRenderersFactory(appCtx) {
+            override fun buildAudioSink(
+                context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setAudioProcessors(arrayOf(proc))
+                .build()
+        }
+        return ExoPlayer.Builder(appCtx, renderers)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
+                false,
+            )
+            .build()
+    }
+
+    /** Plays the song's music on one extra output, kept in step with the main player. */
+    private class AuxPlayer(val device: AudioDeviceInfo?, val player: ExoPlayer, val proc: GainBalanceAudioProcessor) {
+        var delayMs = 0
+        var lastSeek = 0L
+        private var speed = 1f
+        var source: Uri? = null
+
+        fun setSpeed(s: Float) {
+            if (kotlin.math.abs(s - speed) > 0.002f) {
+                speed = s
+                player.setPlaybackSpeed(s)
+            }
         }
     }
 
-    private var micWanted = false
+    private fun currentMusicUri(): Uri? = prepared?.let { it.audioUri ?: it.videoUri }
+
+    private fun AuxPlayer.load(uri: Uri?) {
+        source = uri
+        player.stop()
+        if (uri == null) return
+        player.setMediaSource(sourceFor(uri))
+        player.prepare()
+        player.playWhenReady = false // syncAux() starts it in step with the main player
+    }
+
+    /**
+     * Applies the mixer settings and the device routing:
+     *  - mic: every enabled mic goes to every enabled output that has "Mic" on (LiveMixer)
+     *  - music: the main player feeds the first output with "Music" on; each other one gets an AuxPlayer
+     */
+    private fun applyRouting(m: MixSettings, r: RoutingSettings, ins: List<AudioDev>, outs: List<AudioDev>) {
+        mic.gain = Dsp.dbToLinear(m.micGainDb)
+        mic.balance = m.micBalance
+        mic.echo = m.micEcho
+        mic.inputParams = ins.associate { it.key to (Dsp.dbToLinear(r.input(it.key).gainDb) to r.input(it.key).balance) }
+        mic.outputParams = outs.associate { it.key to Dsp.dbToLinear(r.output(it.key).gainDb) }
+        val canRecord = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val plan = if (m.micEnabled && canRecord) MixPlan(
+            inputs = ins.filter { r.input(it.key).enabled },
+            outputs = outs.filter { r.output(it.key).let { c -> c.enabled && c.mic } },
+        ) else null
+        mixerExec.execute { mic.apply(plan) }
+        if (m.micEnabled != micWanted) {
+            micWanted = m.micEnabled
+            PlaybackService.refresh(appCtx)
+        }
+
+        val master = Dsp.dbToLinear(m.videoGainDb)
+        val musicOuts = outs.filter { r.output(it.key).let { c -> c.enabled && c.music } }
+        val primary = musicOuts.firstOrNull()
+        if (primary?.key != primaryKey) {
+            primaryKey = primary?.key
+            exo.setPreferredAudioDevice(primary?.info)
+        }
+        processor.gain = if (primary == null) 0f else master * Dsp.dbToLinear(r.output(primary.key).gainDb)
+        processor.balance = m.videoBalance
+        primaryDelayMs = primary?.let { r.output(it.key).delayMs } ?: 0
+
+        val wanted = musicOuts.drop(1)
+        auxPlayers.keys.toList()
+            .filter { k -> wanted.none { it.key == k && it.info?.id == auxPlayers[k]?.device?.id } }
+            .forEach { k -> auxPlayers.remove(k)?.player?.release() }
+        for (d in wanted) {
+            val cfg = r.output(d.key)
+            val a = auxPlayers.getOrPut(d.key) {
+                val proc = GainBalanceAudioProcessor()
+                val p = newPlayer(proc).apply {
+                    setPreferredAudioDevice(d.info)
+                    trackSelectionParameters = trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
+                }
+                AuxPlayer(d.info, p, proc).also { it.load(currentMusicUri()) }
+            }
+            a.proc.gain = master * Dsp.dbToLinear(cfg.gainDb)
+            a.proc.balance = m.videoBalance
+            a.delayMs = cfg.delayMs
+        }
+    }
+
+    /** Keeps every extra output's music within ~20 ms of the main clock (TV or main player). */
+    private fun syncAux() {
+        if (auxPlayers.isEmpty() || prepared == null || _state.value.status == Status.LOADING) return
+        val r = rmc
+        val playing: Boolean
+        val base: Long
+        if (r != null) {
+            playing = r.playerState == MediaStatus.PLAYER_STATE_PLAYING
+            base = r.approximateStreamPosition - Prefs.mix.value.syncOffsetMs
+        } else {
+            if (exo.playbackState == Player.STATE_IDLE) return
+            playing = exo.isPlaying
+            base = exo.currentPosition + primaryDelayMs
+        }
+        val now = System.currentTimeMillis()
+        for (a in auxPlayers.values) {
+            val p = a.player
+            if (a.source == null || p.playbackState == Player.STATE_IDLE) continue
+            val target = (base - a.delayMs).coerceAtLeast(0)
+            val drift = p.currentPosition - target
+            if (!playing) {
+                if (p.playWhenReady) p.pause()
+                a.setSpeed(1f)
+                if (abs(drift) > 100 && p.playbackState == Player.STATE_READY && now - a.lastSeek > 500) {
+                    p.seekTo(target); a.lastSeek = now
+                }
+                continue
+            }
+            if (!p.playWhenReady) {
+                p.seekTo(target); a.lastSeek = now
+                p.play()
+                continue
+            }
+            if (p.playbackState != Player.STATE_READY) continue
+            when {
+                abs(drift) > 400 -> if (now - a.lastSeek > 1500) {
+                    p.seekTo(target); a.lastSeek = now; a.setSpeed(1f)
+                }
+                // Small drift: nudge the speed (pitch is kept) instead of jumping.
+                abs(drift) > 20 -> a.setSpeed(1f - (drift / 2000f).coerceIn(-0.05f, 0.05f))
+                else -> a.setSpeed(1f)
+            }
+        }
+    }
 
     // ---------------------------------------------------------------- queue
 
@@ -281,7 +414,7 @@ object Karaoke {
         val r = rmc
         if (r != null) {
             r.seek(MediaSeekOptions.Builder().setPosition(ms).build())
-            exo.seekTo((ms - Prefs.mix.value.syncOffsetMs).coerceAtLeast(0))
+            exo.seekTo((ms - Prefs.mix.value.syncOffsetMs - primaryDelayMs).coerceAtLeast(0))
             lastCorrectionAt = System.currentTimeMillis()
         } else {
             exo.seekTo(ms)
@@ -292,6 +425,7 @@ object Karaoke {
     fun stop() {
         loadJob?.cancel()
         exo.stop()
+        auxPlayers.values.forEach { it.player.stop(); it.source = null }
         rmc?.stop()
         _state.update { it.copy(status = Status.IDLE, positionMs = 0) }
         PlaybackService.refresh(appCtx)
@@ -315,6 +449,7 @@ object Karaoke {
         _state.update { it.copy(index = index, status = Status.LOADING, error = null, positionMs = startMs, durationMs = item.durationSec * 1000) }
         loadJob = scope.launch {
             exo.stop()
+            auxPlayers.values.forEach { it.player.stop(); it.source = null }
             val p = try {
                 withContext(Dispatchers.IO) { prepare(item) }
             } catch (e: Exception) {
@@ -323,6 +458,7 @@ object Karaoke {
                 return@launch
             }
             prepared = p
+            auxPlayers.values.forEach { it.load(p.audioUri ?: p.videoUri) }
             _state.update { it.copy(fromDownload = p.fromDownload, videoHeight = p.height) }
             val r = rmc
             if (r != null) loadOnCast(r, p, startMs, autoplay) else loadLocal(p, startMs, autoplay)
@@ -379,7 +515,7 @@ object Karaoke {
         val audioSrc = p.audioUri?.let { sourceFor(it) } ?: sourceFor(p.videoUri)
         exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
-        exo.setMediaSource(audioSrc, (startMs - Prefs.mix.value.syncOffsetMs).coerceAtLeast(0))
+        exo.setMediaSource(audioSrc, (startMs - Prefs.mix.value.syncOffsetMs - primaryDelayMs).coerceAtLeast(0))
         exo.prepare()
         exo.playWhenReady = false // follows the TV, see syncToCast()
 
@@ -417,6 +553,7 @@ object Karaoke {
     // ---------------------------------------------------------------- sync / status
 
     private fun tick() {
+        syncAux()
         val r = rmc
         if (r != null) syncToCast(r)
         else if (_state.value.status != Status.LOADING && _state.value.current != null) {
@@ -450,7 +587,7 @@ object Karaoke {
         if (r.mediaInfo == null && r.playerState == MediaStatus.PLAYER_STATE_UNKNOWN) return
         val now = System.currentTimeMillis()
         val castPos = r.approximateStreamPosition
-        val target = (castPos - Prefs.mix.value.syncOffsetMs).coerceAtLeast(0)
+        val target = (castPos - Prefs.mix.value.syncOffsetMs - primaryDelayMs).coerceAtLeast(0)
         fun correct() {
             if (exo.playbackState != Player.STATE_READY) return
             val drift = exo.currentPosition - target

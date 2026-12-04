@@ -15,6 +15,12 @@ along. Your **microphone is amplified and mixed with the song's audio** on the p
   - **Music volume** −30…+12 dB, **music balance** L↔R
   - **TV sync** (only while casting): moves the phone's music up to ±1.5 s against the TV picture
   - A soft limiter, so boosting never clips harshly
+- **Mics & speakers, any number at once** (Sing → *Mics & speakers*): tick every mic and speaker you
+  want to use, including phone mic, wired headset, USB mics/interfaces, **Bluetooth speakers and
+  headphones**, **Bluetooth headset mics**, HDMI and line out. Each mic has its own level and balance.
+  For each speaker you choose whether it plays the mic, the music or both, and set its own level and a
+  music delay to line it up with the others. Devices that connect or disconnect are picked up
+  automatically, and every device shows a live status.
 - **Pre-download** single videos, whole playlists or the queue. The app first checks the size of
   every item. Small downloads start right away. A **warning dialog** appears when the total is over your
   limit (Library → Settings, 100 MB…5 GB, default 500 MB), and the download is blocked when it won't fit
@@ -40,6 +46,14 @@ seconds late, which makes karaoke impossible. The app splits the work instead:
   slider to fine-tune lip sync, because the TV's own picture processing adds delay.
 - The mic path is `AudioRecord(VOICE_PERFORMANCE)` → DSP → a low-latency `AudioTrack`. On wired or USB
   output the voice delay is a few tens of milliseconds.
+- **Several outputs at once.** The live voice mix gets its own low-latency track on each output. Each
+  extra output that plays music gets its own audio player. That player stays within ~20 ms of the main
+  clock (the TV, or the phone's video player) by nudging its playback speed, or by seeking when it's far off.
+- **Several mics at once.** The first mic sets the pace, and the others feed in through short buffers.
+  Whether a phone can record from two mics at the same time depends on its hardware. USB mics plus the
+  phone's own mic usually work. When Android won't open a mic alongside the others, its status line says so.
+- **Bluetooth mics** only work in the headset's "call mode" (SCO / LE Audio). While one is in use, that
+  headset plays low-quality mono audio, and the app warns about this.
 - **Bluetooth adds 150–300 ms** to the voice. The app detects this and warns you. For a party, plug
   the phone into a speaker or into the TV/soundbar's aux input with a cable, or use a USB-C audio adapter.
 - Without a Chromecast, everything plays on the phone (video on screen, same mixer).
@@ -63,8 +77,11 @@ The phone can also run a hotspot that the Chromecast joins.
 | `yt/YouTubeRepo.kt` | search, playlists, stream picking (H.264 MP4 ≤ chosen height + original-language audio) |
 | `yt/Http.kt` | chunked range fetching of googlevideo streams (avoids throttling) |
 | `server/MediaServer.kt` | in-app HTTP server with Range support; serves files or proxies YouTube to the TV |
-| `player/Karaoke.kt` | engine: queue, local/Cast modes, TV↔phone sync |
-| `audio/MicMonitor.kt` | real-time mic amplifier, echo, balance, level meter, output-route detection |
+| `player/Karaoke.kt` | engine: queue, local/Cast modes, TV↔phone sync, music on several speakers |
+| `audio/LiveMixer.kt` | real-time multi-mic → multi-speaker voice mixer: per-device level/balance, echo, meters |
+| `audio/AudioDevices.kt` | live list of mics/speakers (USB, wired, Bluetooth, HDMI…) |
+| `audio/BluetoothCallAudio.kt` | turns on a Bluetooth headset's mic link (SCO / LE Audio) |
+| `data/Routing.kt` | which devices are on and their per-device settings |
 | `audio/GainBalanceAudioProcessor.kt` | music gain/balance inside ExoPlayer |
 | `download/Downloads.kt` | size estimation, download queue, resume, library on disk |
 | `ui/*` | Compose UI: Sing (player + mixer), Find, Queue, Library (+ settings) |

@@ -42,7 +42,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.karaokecast.audio.Dsp
-import com.karaokecast.audio.OutputRoute
 import com.karaokecast.data.MixSettings
 import com.karaokecast.data.Prefs
 import com.karaokecast.player.Karaoke
@@ -55,7 +54,6 @@ fun MixerPanel(isCasting: Boolean, onMicToggle: (Boolean) -> Unit) {
     val mix by Prefs.mix.collectAsState()
     val level by Karaoke.mic.level.collectAsState()
     val clipping by Karaoke.mic.clipping.collectAsState()
-    val route by Karaoke.mic.route.collectAsState()
     val micRunning by Karaoke.mic.running.collectAsState()
     val d = MixSettings()
 
@@ -68,7 +66,6 @@ fun MixerPanel(isCasting: Boolean, onMicToggle: (Boolean) -> Unit) {
         }
         BalanceControl("Mic balance", mix.micBalance) { v -> Prefs.updateMix { it.copy(micBalance = v) } }
         PercentControl("Echo", mix.micEcho, d.micEcho) { v -> Prefs.updateMix { it.copy(micEcho = v) } }
-        if (micRunning) RouteHint(route)
     }
 
     MixCard("Music (video sound)", Icons.Default.MusicNote) {
@@ -77,6 +74,8 @@ fun MixerPanel(isCasting: Boolean, onMicToggle: (Boolean) -> Unit) {
         }
         BalanceControl("Music balance", mix.videoBalance) { v -> Prefs.updateMix { it.copy(videoBalance = v) } }
     }
+
+    RoutingCard()
 
     if (isCasting) MixCard("TV picture sync", Icons.Default.Sync) {
         SyncControl(mix.syncOffsetMs) { v -> Prefs.updateMix { it.copy(syncOffsetMs = v) } }
@@ -90,7 +89,7 @@ fun MixerPanel(isCasting: Boolean, onMicToggle: (Boolean) -> Unit) {
 }
 
 @Composable
-private fun MixCard(
+fun MixCard(
     title: String,
     icon: ImageVector,
     trailing: @Composable () -> Unit = {},
@@ -203,7 +202,7 @@ private fun SyncControl(offsetMs: Int, onChange: (Int) -> Unit) {
 }
 
 @Composable
-private fun LevelMeter(level: Float, clipping: Boolean) {
+fun LevelMeter(level: Float, clipping: Boolean) {
     // dB scale: -48 dBFS .. 0 dBFS
     val frac = if (level <= 0f) 0f else ((20 * log10(level) + 48f) / 48f).coerceIn(0f, 1f)
     val color = when {
@@ -223,23 +222,5 @@ private fun LevelMeter(level: Float, clipping: Boolean) {
             style = MaterialTheme.typography.labelSmall,
             color = if (clipping) MeterRed else Color.Unspecified,
         )
-    }
-}
-
-@Composable
-private fun RouteHint(route: OutputRoute) {
-    val (warn, text) = when (route) {
-        OutputRoute.BLUETOOTH -> true to "Bluetooth adds 150–300 ms delay to your voice. For real karaoke use a wired speaker/headphones or a USB audio adapter."
-        OutputRoute.SPEAKER -> true to "Phone speaker: keep the mic away from it to avoid howling. A wired or USB speaker works best."
-        OutputRoute.WIRED, OutputRoute.USB -> false to "Low-latency output: voice delay is minimal."
-        else -> return
-    }
-    Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.Top) {
-        Icon(
-            if (warn) Icons.Default.Warning else Icons.Default.Info, null,
-            Modifier.size(18.dp), tint = if (warn) MeterYellow else MeterGreen,
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(text, style = MaterialTheme.typography.bodySmall)
     }
 }

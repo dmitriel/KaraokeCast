@@ -3,6 +3,7 @@ package com.karaokecast
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import com.karaokecast.audio.AudioDevices
 import com.karaokecast.data.Prefs
 import com.karaokecast.download.Downloads
 import com.karaokecast.player.Karaoke
@@ -28,6 +29,7 @@ class App : Application() {
         createChannels()
         MediaServer.start()
         Downloads.init(this)
+        AudioDevices.init(this)
         Karaoke.init(this)
     }
 

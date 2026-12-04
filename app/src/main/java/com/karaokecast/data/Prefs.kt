@@ -35,6 +35,9 @@ object Prefs {
     private lateinit var sp: SharedPreferences
     private val _mix = MutableStateFlow(MixSettings())
     val mix: StateFlow<MixSettings> = _mix.asStateFlow()
+    private val _routing = MutableStateFlow(RoutingSettings())
+    /** Which mics and speakers are used, and their per-device settings. */
+    val routing: StateFlow<RoutingSettings> = _routing.asStateFlow()
     private val _app = MutableStateFlow(AppSettings())
     val app: StateFlow<AppSettings> = _app.asStateFlow()
 
@@ -50,6 +53,7 @@ object Prefs {
             videoBalance = sp.getFloat("videoBalance", d.videoBalance),
             syncOffsetMs = sp.getInt("syncOffsetMs", d.syncOffsetMs),
         )
+        _routing.value = RoutingSettings.fromJson(sp.getString("routing", null))
         val a = AppSettings()
         _app.value = AppSettings(
             maxHeight = sp.getInt("maxHeight", a.maxHeight),
@@ -69,6 +73,18 @@ object Prefs {
             .putInt("syncOffsetMs", m.syncOffsetMs)
             .apply()
     }
+
+    fun updateRouting(f: (RoutingSettings) -> RoutingSettings) {
+        val r = f(_routing.value)
+        _routing.value = r
+        sp.edit().putString("routing", r.toJson()).apply()
+    }
+
+    fun updateInput(key: String, f: (InputConfig) -> InputConfig) =
+        updateRouting { r -> r.copy(inputs = r.inputs + (key to f(r.input(key)))) }
+
+    fun updateOutput(key: String, f: (OutputConfig) -> OutputConfig) =
+        updateRouting { r -> r.copy(outputs = r.outputs + (key to f(r.output(key)))) }
 
     fun updateApp(f: (AppSettings) -> AppSettings) {
         val a = f(_app.value)
