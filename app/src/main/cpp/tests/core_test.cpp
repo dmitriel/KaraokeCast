@@ -126,7 +126,43 @@ static void testTestModeDoesNotMixMic() {
     CHECK(maxAbs == 0.f, "mic leaked into output during test: %f", maxAbs);
 }
 
+/** Steady-state output/input amplitude (dB) of a sine at f through the core. */
+static float eqResponseDb(float f, float bass, float presence, float air, bool lowCut) {
+    MixerCore c;
+    const int sr = 48000, n = 480;
+    c.configure(sr, 1, n);
+    c.eqBassDb = bass; c.eqPresenceDb = presence; c.eqAirDb = air; c.lowCut = lowCut;
+    std::vector<float> in(n);
+    float peak = 0.f;
+    for (int blk = 0; blk < 200; blk++) { // 2 s: long enough to settle at 30 Hz
+        for (int k = 0; k < n; k++) in[k] = 0.1f * std::sin(2 * M_PI * f * (blk * n + k) / sr);
+        const float *ins[] = {in.data()};
+        const float *m = c.process(ins, n);
+        if (blk >= 150) for (int k = 0; k < n; k++) peak = std::max(peak, std::fabs(m[2 * k]));
+    }
+    return 20.f * std::log10(peak / 0.1f);
+}
+
+static void testEq() {
+    float d;
+    d = eqResponseDb(1000, 0, 0, 0, false);
+    CHECK(std::fabs(d) < 0.05f, "flat EQ changed level: %f dB", d);
+    d = eqResponseDb(2500, 0, 12, 0, false);
+    CHECK(std::fabs(d - 12) < 0.3f, "presence +12 at 2.5k gave %f dB", d);
+    d = eqResponseDb(100, 0, 12, 0, false);
+    CHECK(std::fabs(d) < 1.0f, "presence leaked to 100 Hz: %f dB", d);
+    d = eqResponseDb(40, 9, 0, 0, false);
+    CHECK(std::fabs(d - 9) < 1.0f, "bass +9 at 40 Hz gave %f dB", d);
+    d = eqResponseDb(16000, 0, 0, -9, false);
+    CHECK(std::fabs(d + 9) < 1.0f, "air -9 at 16k gave %f dB", d);
+    d = eqResponseDb(30, 0, 0, 0, true);
+    CHECK(d < -12.f, "low cut only gave %f dB at 30 Hz", d);
+    d = eqResponseDb(1000, 0, 0, 0, true);
+    CHECK(std::fabs(d) < 0.2f, "low cut touched 1 kHz: %f dB", d);
+}
+
 int main() {
+    testEq();
     testMixGainBalance();
     testMasterBalanceAndClip();
     testRampIsSmooth();

@@ -42,6 +42,8 @@ data class ResolvedMedia(
     val video: StreamRef,
     /** Null only if YouTube gave no separate audio track (then [video] carries the sound). */
     val audio: StreamRef?,
+    /** Video with sound in one file, for when the TV should play the song itself. Often only 360p. */
+    val muxed: StreamRef? = null,
 ) {
     val totalBytes: Long get() = video.length.coerceAtLeast(0) + (audio?.length?.coerceAtLeast(0) ?: 0)
 }
@@ -122,7 +124,8 @@ object YouTubeRepo {
             ?: pickVideo(info.videoStreams, maxHeight)
             ?: throw IOException("No playable video stream found for this video")
         val audio = pickAudio(info.audioStreams)
-        return ResolvedMedia(fullItem, video.toRef(video.height), audio?.toRef())
+        val muxed = pickVideo(info.videoStreams.filter { !it.isVideoOnly }, maxHeight)
+        return ResolvedMedia(fullItem, video.toRef(video.height), audio?.toRef(), muxed?.toRef(muxed.height))
     }
 
     private fun pickVideo(list: List<VideoStream>, maxHeight: Int): VideoStream? {

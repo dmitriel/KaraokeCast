@@ -44,7 +44,11 @@ import com.karaokecast.data.RoutingSettings
 import android.media.AudioDeviceInfo
 import kotlinx.coroutines.flow.combine
 import java.util.concurrent.Executors
+import com.karaokecast.data.CastAudio
 import com.karaokecast.data.MixSettings
+import com.karaokecast.download.TvMux
+import com.karaokecast.audio.VoiceEq
+import java.io.IOException
 import com.karaokecast.data.Prefs
 import com.karaokecast.download.Downloads
 import com.karaokecast.server.MediaServer
@@ -92,6 +96,7 @@ data class PlayerState(
 @OptIn(UnstableApi::class)
 object Karaoke {
     private const val TAG = "Karaoke"
+    private const val NO_LAN = "Phone has no Wi-Fi address the TV can reach"
     private lateinit var appCtx: Context
     lateinit var exo: ExoPlayer
         private set
@@ -119,6 +124,8 @@ object Karaoke {
         val audioUri: Uri?,
         val castVideoUrl: String?,
         val videoMime: String,
+        /** Prepares (if needed) and returns a URL + mime of video WITH sound for the TV, or throws. */
+        val castWithSound: () -> Pair<String, String>,
         val height: Int,
         val fromDownload: Boolean,
     )
@@ -222,6 +229,18 @@ object Karaoke {
 
     private fun currentMusicUri(): Uri? = prepared?.let { it.audioUri ?: it.videoUri }
 
+    private var lastCastAudio: CastAudio? = null
+    /** Casting in "TV plays the song" mode: the phone plays no music. */
+    private val tvAudio: Boolean get() = rmc != null && Prefs.mix.value.castAudio == CastAudio.TV
+
+    /** In TV mode the music level slider sets the TV's stream volume (0 dB = full). */
+    private fun applyTvVolume() {
+        if (!tvAudio) return
+        val r = rmc ?: return
+        if (r.mediaInfo == null) return
+        r.setStreamVolume(Dsp.dbToLinear(Prefs.mix.value.videoGainDb).toDouble().coerceIn(0.0, 1.0))
+    }
+
     private fun AuxPlayer.load(uri: Uri?) {
         source = uri
         player.stop()
@@ -240,6 +259,7 @@ object Karaoke {
         mic.gain = Dsp.dbToLinear(m.micGainDb)
         mic.balance = m.micBalance
         mic.echo = m.micEcho
+        mic.eq = VoiceEq(m.eqBassDb, m.eqPresenceDb, m.eqAirDb, m.lowCut)
         mic.inputParams = ins.associate { it.key to (Dsp.dbToLinear(r.input(it.key).gainDb) to r.input(it.key).balance) }
         mic.outputParams = outs.associate { it.key to Dsp.dbToLinear(r.output(it.key).gainDb) }
         val canRecord = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.RECORD_AUDIO) ==
@@ -255,7 +275,18 @@ object Karaoke {
         }
 
         val master = Dsp.dbToLinear(m.videoGainDb)
-        val musicOuts = outs.filter { r.output(it.key).let { c -> c.enabled && c.music } }
+        if (m.castAudio != lastCastAudio) {
+            val wasTv = lastCastAudio == CastAudio.TV
+            lastCastAudio = m.castAudio
+            // Switching modes mid-song: reload so the TV gets (or loses) the song's sound.
+            if (rmc != null && _state.value.current != null && (wasTv || m.castAudio == CastAudio.TV)) {
+                val playing = _state.value.status == Status.PLAYING || _state.value.status == Status.BUFFERING
+                load(_state.value.index, _state.value.positionMs, autoplay = playing)
+            }
+        }
+        applyTvVolume()
+        // In "TV plays the song" mode the phone's speakers get the voice only.
+        val musicOuts = if (tvAudio) emptyList() else outs.filter { r.output(it.key).let { c -> c.enabled && c.music } }
         val primary = musicOuts.firstOrNull()
         if (primary?.key != primaryKey) {
             primaryKey = primary?.key
@@ -440,7 +471,7 @@ object Karaoke {
         val r = rmc
         if (r != null) {
             r.seek(MediaSeekOptions.Builder().setPosition(ms).build())
-            exo.seekTo((ms - Prefs.mix.value.syncOffsetMs - primaryDelayMs).coerceAtLeast(0))
+            if (!tvAudio) exo.seekTo((ms - Prefs.mix.value.syncOffsetMs - primaryDelayMs).coerceAtLeast(0))
             lastCorrectionAt = System.currentTimeMillis()
         } else {
             exo.seekTo(ms)
@@ -484,7 +515,7 @@ object Karaoke {
                 return@launch
             }
             prepared = p
-            auxPlayers.values.forEach { it.load(p.audioUri ?: p.videoUri) }
+            if (!tvAudio) auxPlayers.values.forEach { it.load(p.audioUri ?: p.videoUri) }
             _state.update { it.copy(fromDownload = p.fromDownload, videoHeight = p.height) }
             val r = rmc
             if (r != null) loadOnCast(r, p, startMs, autoplay) else loadLocal(p, startMs, autoplay)
@@ -504,6 +535,13 @@ object Karaoke {
                 audioUri = local.audioFile?.let { Uri.fromFile(it) },
                 castVideoUrl = MediaServer.lanUrl(vKey),
                 videoMime = local.videoMime,
+                castWithSound = {
+                    val file = local.audioFile?.let { TvMux.muxedFor(local.videoFile.parentFile!!, local.videoFile, it) }
+                        ?: local.videoFile
+                    val key = "${item.id}/tv"
+                    MediaServer.register(key, Source.FileSource(file, "video/mp4"))
+                    (MediaServer.lanUrl(key) ?: throw IOException(NO_LAN)) to (if (file == local.videoFile) local.videoMime else "video/mp4")
+                },
                 height = local.height,
                 fromDownload = true,
             )
@@ -517,7 +555,15 @@ object Karaoke {
         }
         val (vLocal, vCast) = serve("video", m.video.url, m.video.mime, m.video.length)
         val aLocal = m.audio?.let { serve("audio", it.url, it.mime, it.length).first }
-        return Prepared(m.item, vLocal, aLocal, vCast, m.video.mime, m.video.height, fromDownload = false)
+        val withSound = m.muxed ?: m.video.takeIf { m.audio == null }
+        val tv = withSound?.let { serve("tv", it.url, it.mime, it.length).second to it.mime }
+        return Prepared(m.item, vLocal, aLocal, vCast, m.video.mime,
+            castWithSound = {
+                tv?.let { (url, mime) -> (url ?: throw IOException(NO_LAN)) to mime }
+                    ?: throw IOException("YouTube offers no TV-ready version with sound for this video. " +
+                        "Download it first, or switch the TV sound to \"Phone mixes\".")
+            },
+            height = m.video.height, fromDownload = false)
     }
 
     private fun sourceFor(uri: Uri): MediaSource {
@@ -536,7 +582,21 @@ object Karaoke {
         exo.playWhenReady = autoplay
     }
 
-    private fun loadOnCast(r: RemoteMediaClient, p: Prepared, startMs: Long, autoplay: Boolean) {
+    private suspend fun loadOnCast(r: RemoteMediaClient, p: Prepared, startMs: Long, autoplay: Boolean) {
+        if (Prefs.mix.value.castAudio == CastAudio.TV) {
+            // The TV plays the song with its sound; the phone only does the live voice.
+            exo.stop()
+            exo.clearMediaItems()
+            auxPlayers.values.forEach { it.player.stop(); it.source = null }
+            val (url, mime) = try {
+                withContext(Dispatchers.IO) { p.castWithSound() }
+            } catch (e: Exception) {
+                _state.update { it.copy(status = Status.ERROR, error = e.message ?: "Couldn't prepare the video for the TV") }
+                return
+            }
+            sendToCast(r, p, url, mime, startMs, autoplay, muted = false)
+            return
+        }
         // Phone side: audio only (no need to download the video twice).
         val audioSrc = p.audioUri?.let { sourceFor(it) } ?: sourceFor(p.videoUri)
         exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
@@ -547,9 +607,13 @@ object Karaoke {
 
         val url = p.castVideoUrl
         if (url == null) {
-            _state.update { it.copy(status = Status.ERROR, error = "Phone has no Wi-Fi address the TV can reach") }
+            _state.update { it.copy(status = Status.ERROR, error = NO_LAN) }
             return
         }
+        sendToCast(r, p, url, p.videoMime, startMs, autoplay, muted = true)
+    }
+
+    private fun sendToCast(r: RemoteMediaClient, p: Prepared, url: String, mime: String, startMs: Long, autoplay: Boolean, muted: Boolean) {
         val meta = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
             putString(MediaMetadata.KEY_TITLE, p.item.title)
             putString(MediaMetadata.KEY_SUBTITLE, p.item.uploader)
@@ -558,7 +622,7 @@ object Karaoke {
         val info = MediaInfo.Builder(url)
             .setContentUrl(url)
             .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
-            .setContentType(p.videoMime)
+            .setContentType(mime)
             .setMetadata(meta)
             .apply { if (p.item.durationSec > 0) setStreamDuration(p.item.durationSec * 1000) }
             .build()
@@ -569,7 +633,9 @@ object Karaoke {
             .build()
         r.load(req).setResultCallback { res ->
             if (res.status.isSuccess) {
-                r.setStreamMute(true) // the TV must stay silent: audio comes from the phone mixer
+                // Mix mode: the TV must stay silent (its stream has no sound anyway); audio comes from the phone.
+                r.setStreamMute(muted)
+                if (!muted) applyTvVolume()
             } else {
                 _state.update { it.copy(status = Status.ERROR, error = "TV could not load the video (${res.status.statusCode})") }
             }
@@ -615,6 +681,7 @@ object Karaoke {
         val castPos = r.approximateStreamPosition
         val target = (castPos - Prefs.mix.value.syncOffsetMs - primaryDelayMs).coerceAtLeast(0)
         fun correct() {
+            if (tvAudio) return
             if (exo.playbackState != Player.STATE_READY) return
             val drift = exo.currentPosition - target
             if (abs(drift) > 180 && now - lastCorrectionAt > 1500) {
@@ -625,7 +692,7 @@ object Karaoke {
         val status = when (r.playerState) {
             MediaStatus.PLAYER_STATE_PLAYING -> {
                 correct()
-                if (!exo.playWhenReady) exo.play()
+                if (!exo.playWhenReady && !tvAudio) exo.play()
                 Status.PLAYING
             }
             MediaStatus.PLAYER_STATE_PAUSED -> {
@@ -671,6 +738,7 @@ object Karaoke {
         val wasPlaying = exo.playWhenReady
         castSession = session
         _state.update { it.copy(castDevice = session.castDevice?.friendlyName ?: "TV") }
+        lastRoute?.let { applyRouting(it.mix, it.routing, it.inputs, it.outputs) }
         if (_state.value.current != null) load(_state.value.index, pos, autoplay = wasPlaying || _state.value.status == Status.PLAYING)
     }
 
@@ -679,6 +747,7 @@ object Karaoke {
         val pos = _state.value.positionMs
         castSession = null
         _state.update { it.copy(castDevice = null) }
+        lastRoute?.let { applyRouting(it.mix, it.routing, it.inputs, it.outputs) }
         if (_state.value.current != null) load(_state.value.index, pos, autoplay = false)
     }
 

@@ -44,6 +44,15 @@ seconds late, which makes karaoke impossible. The app splits the work instead:
                └─ microphone ─► gain ─► echo ─► balance ───┘   (Android's mixer, low-latency path)
 ```
 
+- **Two TV sound modes** (Mix card → *TV sound*, while casting):
+  - *Phone mixes* (default): the TV gets a video-only stream, so it is silent. The phone mixes the song
+    and the voice, with full control over levels, balance and speakers.
+  - *TV plays the song*: the Chromecast gets the video **with** sound and plays the song itself. The phone
+    is a straight mic amplifier (gain, EQ, echo) to its speakers. The music level slider sets the TV
+    volume. Streamed songs use YouTube's combined stream, often 360p only. Downloaded songs are joined
+    on the phone into one MP4 (no re-encoding) at full quality, the first time they're cast this way.
+- **Voice EQ**: an 80 Hz low cut, plus bass (150 Hz shelf), presence (2.5 kHz) and air (8 kHz shelf),
+  ±12 dB each. It runs in the native mixer, in both modes.
 - The **TV is the master clock**. Several times a second the app compares the Chromecast position
   with the local audio and re-aligns the audio if it drifts more than ~180 ms. Use the *TV sync*
   slider to fine-tune lip sync, because the TV's own picture processing adds delay.
@@ -99,6 +108,7 @@ The phone can also run a hotspot that the Chromecast joins.
 | `cpp/Engine.cpp` | Oboe streams: full-duplex callback, latency tuning, device status, JNI |
 | `cpp/MixerCore.h` | real-time mix: per-mic level/balance, echo, master gain/balance, meters, latency-test mode |
 | `audio/NativeAudio.kt` | JNI bridge to the engine |
+| `download/TvMux.kt` | joins a download's video + audio into one MP4 for "TV plays the song" mode |
 | `audio/LiveMixer.kt` | picks devices for the engine, Bluetooth mic links, settings and status for the UI |
 | `ui/Performance.kt` | keep-screen-on, sustained performance, battery-optimization exemption |
 | `audio/AudioDevices.kt` | live list of mics/speakers (USB, wired, Bluetooth, HDMI…) |

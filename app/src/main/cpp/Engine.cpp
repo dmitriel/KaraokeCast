@@ -306,6 +306,17 @@ Java_com_karaokecast_audio_NativeAudio_nativeSetMaster(JNIEnv *, jclass, jfloat 
 }
 
 JNIEXPORT void JNICALL
+Java_com_karaokecast_audio_NativeAudio_nativeSetEq(JNIEnv *, jclass, jfloat bass, jfloat presence, jfloat air,
+                                                   jboolean lowCut) {
+    std::lock_guard<std::mutex> l(gLock);
+    if (!gEngine) return;
+    gEngine->core.eqBassDb = bass;
+    gEngine->core.eqPresenceDb = presence;
+    gEngine->core.eqAirDb = air;
+    gEngine->core.lowCut = lowCut;
+}
+
+JNIEXPORT void JNICALL
 Java_com_karaokecast_audio_NativeAudio_nativeSetInput(JNIEnv *, jclass, jint i, jfloat gain, jfloat balance) {
     std::lock_guard<std::mutex> l(gLock);
     if (!gEngine || i < 0 || i >= karaoke::kMaxInputs) return;

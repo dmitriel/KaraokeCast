@@ -88,6 +88,9 @@ fun RoutingCard() {
         HorizontalDivider(Modifier.padding(top = 10.dp))
         SubHeader("Speakers")
         outputs.forEach { dev -> OutputRow(dev, routing.output(dev.key), outStatus[dev.key], mix.micEnabled) }
+        val casting by Karaoke.state.collectAsState()
+        if (casting.isCasting && mix.castAudio == com.karaokecast.data.CastAudio.TV) Hint(false,
+            "The TV is playing the song, so these speakers get your voice only (their Music setting is paused).")
         val enabled = outputs.filter { routing.output(it.key).enabled }
         if (enabled.isEmpty()) Hint(true, "No speaker selected: you won't hear anything.")
         if (enabled.any { it.isDefault } && enabled.size > 1) Hint(false,

@@ -24,6 +24,8 @@ data class OutputStatus(
     val underruns: Int = 0,
 )
 
+data class VoiceEq(val bassDb: Float = 0f, val presenceDb: Float = 0f, val airDb: Float = 0f, val lowCut: Boolean = false)
+
 /** Which mics go to which speakers. The first output drives the timing. */
 data class MixPlan(val inputs: List<AudioDev>, val outputs: List<AudioDev>) {
     /** Two plans are the same if they use the same physical devices. */
@@ -43,6 +45,9 @@ class LiveMixer(private val context: Context) {
     @Volatile var balance = 0f
         set(v) { field = v; pushMaster() }
     @Volatile var echo = 0f
+        set(v) { field = v; pushMaster() }
+    /** Voice EQ (bass, presence, air in dB) and low cut. */
+    @Volatile var eq: VoiceEq = VoiceEq()
         set(v) { field = v; pushMaster() }
     /** key -> (linear gain, balance) */
     @Volatile var inputParams: Map<String, Pair<Float, Float>> = emptyMap()
@@ -177,7 +182,9 @@ class LiveMixer(private val context: Context) {
     }
 
     private fun pushMaster() {
-        if (engineOutputs.isNotEmpty()) NativeAudio.nativeSetMaster(gain, balance, echo)
+        if (engineOutputs.isEmpty()) return
+        NativeAudio.nativeSetMaster(gain, balance, echo)
+        eq.let { NativeAudio.nativeSetEq(it.bassDb, it.presenceDb, it.airDb, it.lowCut) }
     }
 
     private fun pushInputs() {

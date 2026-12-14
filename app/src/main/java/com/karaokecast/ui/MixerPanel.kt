@@ -42,7 +42,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.karaokecast.audio.Dsp
+import com.karaokecast.data.CastAudio
 import com.karaokecast.data.MixSettings
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material3.FilterChip
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.alpha
 import com.karaokecast.data.Prefs
 import com.karaokecast.player.Karaoke
 import kotlin.math.abs
@@ -56,6 +65,24 @@ fun MixerPanel(isCasting: Boolean, onMicToggle: (Boolean) -> Unit) {
     val clipping by Karaoke.mic.clipping.collectAsState()
     val micRunning by Karaoke.mic.running.collectAsState()
     val d = MixSettings()
+    val tvSound = isCasting && mix.castAudio == CastAudio.TV
+
+    if (isCasting) MixCard("TV sound", Icons.Default.Tv) {
+        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = !tvSound, onClick = { Prefs.updateMix { it.copy(castAudio = CastAudio.MIX) } },
+                label = { Text("Phone mixes") })
+            FilterChip(selected = tvSound, onClick = { Prefs.updateMix { it.copy(castAudio = CastAudio.TV) } },
+                label = { Text("TV plays the song") })
+        }
+        Text(
+            if (tvSound) "The TV plays the song with its own sound. The phone only sends your voice (with EQ) to " +
+                "its speakers, so it's a straight mic amplifier. The music level sets the TV volume. Streams often " +
+                "come in 360p only when they include sound; downloaded songs keep their quality."
+            else "The TV shows the picture silently. The phone mixes the song and your voice, with full control " +
+                "over levels, balance and speakers.",
+            style = MaterialTheme.typography.bodySmall, modifier = Modifier.alpha(0.75f).padding(top = 4.dp),
+        )
+    }
 
     MixCard("Microphone", Icons.Default.Mic, trailing = {
         Switch(checked = mix.micEnabled, onCheckedChange = onMicToggle)
@@ -66,13 +93,15 @@ fun MixerPanel(isCasting: Boolean, onMicToggle: (Boolean) -> Unit) {
         }
         BalanceControl("Mic balance", mix.micBalance) { v -> Prefs.updateMix { it.copy(micBalance = v) } }
         PercentControl("Echo", mix.micEcho, d.micEcho) { v -> Prefs.updateMix { it.copy(micEcho = v) } }
+        VoiceEqControls(mix)
     }
 
-    MixCard("Music (video sound)", Icons.Default.MusicNote) {
-        GainControl("Music volume", mix.videoGainDb, MixSettings.VIDEO_MIN_DB, MixSettings.VIDEO_MAX_DB, d.videoGainDb) { v ->
+    MixCard(if (tvSound) "Music (on the TV)" else "Music (video sound)", Icons.Default.MusicNote) {
+        GainControl(if (tvSound) "TV volume" else "Music volume", mix.videoGainDb,
+            MixSettings.VIDEO_MIN_DB, if (tvSound) 0f else MixSettings.VIDEO_MAX_DB, d.videoGainDb) { v ->
             Prefs.updateMix { it.copy(videoGainDb = v) }
         }
-        BalanceControl("Music balance", mix.videoBalance) { v -> Prefs.updateMix { it.copy(videoBalance = v) } }
+        if (!tvSound) BalanceControl("Music balance", mix.videoBalance) { v -> Prefs.updateMix { it.copy(videoBalance = v) } }
     }
 
     RoutingCard()
@@ -83,8 +112,55 @@ fun MixerPanel(isCasting: Boolean, onMicToggle: (Boolean) -> Unit) {
 
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.End) {
         TextButton(onClick = {
-            Prefs.updateMix { MixSettings(micEnabled = it.micEnabled, syncOffsetMs = it.syncOffsetMs) }
+            Prefs.updateMix { MixSettings(micEnabled = it.micEnabled, syncOffsetMs = it.syncOffsetMs, castAudio = it.castAudio) }
         }) { Text("Reset mixer") }
+    }
+}
+
+/** Voice EQ: low cut plus three gentle bands that matter for singing. */
+@Composable
+private fun VoiceEqControls(mix: MixSettings) {
+    var open by remember { mutableStateOf(false) }
+    val flat = mix.eqBassDb == 0f && mix.eqPresenceDb == 0f && mix.eqAirDb == 0f
+    Row(
+        Modifier.fillMaxWidth().clickable { open = !open }.padding(top = 8.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Voice EQ", Modifier.weight(1f), fontWeight = FontWeight.Medium)
+        Text(
+            if (flat) "Flat" else "%+.0f / %+.0f / %+.0f dB".format(mix.eqBassDb, mix.eqPresenceDb, mix.eqAirDb),
+            color = MaterialTheme.colorScheme.secondary,
+        )
+        Icon(if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore, if (open) "Hide EQ" else "Show EQ")
+    }
+    if (!open) return
+    val max = MixSettings.EQ_MAX_DB
+    EqSlider("Bass (150 Hz)", "warmth; cut if boomy", mix.eqBassDb, max) { v -> Prefs.updateMix { it.copy(eqBassDb = v) } }
+    EqSlider("Presence (2.5 kHz)", "clarity; cut if harsh", mix.eqPresenceDb, max) { v -> Prefs.updateMix { it.copy(eqPresenceDb = v) } }
+    EqSlider("Air (8 kHz)", "sparkle; cut if hissy", mix.eqAirDb, max) { v -> Prefs.updateMix { it.copy(eqAirDb = v) } }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text("Low cut (80 Hz)")
+            Text("Removes handling noise, pops and rumble", style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.alpha(0.7f))
+        }
+        Switch(checked = mix.lowCut, onCheckedChange = { on -> Prefs.updateMix { it.copy(lowCut = on) } })
+    }
+    TextButton(onClick = {
+        Prefs.updateMix { it.copy(eqBassDb = 0f, eqPresenceDb = 0f, eqAirDb = 0f) }
+    }) { Text("Flat EQ") }
+}
+
+@Composable
+private fun EqSlider(label: String, hint: String, valueDb: Float, max: Float, onChange: (Float) -> Unit) {
+    Column(Modifier.padding(top = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, Modifier.weight(1f))
+            Text("%+.1f dB".format(valueDb), fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.clickable { onChange(0f) }.padding(4.dp))
+        }
+        Text(hint, style = MaterialTheme.typography.bodySmall, modifier = Modifier.alpha(0.6f))
+        Slider(value = valueDb, onValueChange = { onChange((it * 2).roundToInt() / 2f) }, valueRange = -max..max)
     }
 }
 

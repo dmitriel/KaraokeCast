@@ -27,8 +27,65 @@ inline float softClip(float x) {
     return x < 0 ? -y : y;
 }
 
+/** Direct-form-I biquad (robust when its coefficients change while running). RBJ cookbook designs. */
+struct Biquad {
+    float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+    float x1[2] = {0, 0}, x2[2] = {0, 0}, y1[2] = {0, 0}, y2[2] = {0, 0};
+
+    inline float run(int ch, float x) {
+        float y = b0 * x + b1 * x1[ch] + b2 * x2[ch] - a1 * y1[ch] - a2 * y2[ch];
+        if (std::fabs(y) < 1e-20f) y = 0.f; // no denormals
+        x2[ch] = x1[ch]; x1[ch] = x;
+        y2[ch] = y1[ch]; y1[ch] = y;
+        return y;
+    }
+    void reset() { for (int c = 0; c < 2; c++) x1[c] = x2[c] = y1[c] = y2[c] = 0; }
+    void identity() { b0 = 1; b1 = b2 = a1 = a2 = 0; }
+
+    enum Kind { HighPass, LowShelf, Peak, HighShelf };
+    void design(Kind kind, float sr, float f, float q, float gainDb) {
+        const double A = std::pow(10.0, gainDb / 40.0);
+        const double w = 2.0 * M_PI * std::min<double>(f, sr * 0.45) / sr;
+        const double cw = std::cos(w), sw = std::sin(w);
+        const double alpha = sw / (2.0 * q);
+        double B0, B1, B2, A0, A1, A2;
+        switch (kind) {
+            case HighPass:
+                B0 = (1 + cw) / 2; B1 = -(1 + cw); B2 = (1 + cw) / 2;
+                A0 = 1 + alpha; A1 = -2 * cw; A2 = 1 - alpha;
+                break;
+            case Peak:
+                B0 = 1 + alpha * A; B1 = -2 * cw; B2 = 1 - alpha * A;
+                A0 = 1 + alpha / A; A1 = -2 * cw; A2 = 1 - alpha / A;
+                break;
+            case LowShelf: {
+                const double s2 = 2 * std::sqrt(A) * alpha;
+                B0 = A * ((A + 1) - (A - 1) * cw + s2); B1 = 2 * A * ((A - 1) - (A + 1) * cw);
+                B2 = A * ((A + 1) - (A - 1) * cw - s2);
+                A0 = (A + 1) + (A - 1) * cw + s2; A1 = -2 * ((A - 1) + (A + 1) * cw);
+                A2 = (A + 1) + (A - 1) * cw - s2;
+                break;
+            }
+            default: { // HighShelf
+                const double s2 = 2 * std::sqrt(A) * alpha;
+                B0 = A * ((A + 1) + (A - 1) * cw + s2); B1 = -2 * A * ((A - 1) + (A + 1) * cw);
+                B2 = A * ((A + 1) + (A - 1) * cw - s2);
+                A0 = (A + 1) - (A - 1) * cw + s2; A1 = 2 * ((A - 1) - (A + 1) * cw);
+                A2 = (A + 1) - (A - 1) * cw - s2;
+            }
+        }
+        b0 = float(B0 / A0); b1 = float(B1 / A0); b2 = float(B2 / A0);
+        a1 = float(A1 / A0); a2 = float(A2 / A0);
+    }
+};
+
 class MixerCore {
 public:
+    // Voice EQ: low cut (80 Hz high-pass), bass shelf 150 Hz, presence peak 2.5 kHz, air shelf 8 kHz.
+    static constexpr float kLowCutHz = 80.f, kBassHz = 150.f, kPresenceHz = 2500.f, kAirHz = 8000.f;
+    std::atomic<float> eqBassDb{0.f}, eqPresenceDb{0.f}, eqAirDb{0.f};
+    std::atomic<bool> lowCut{false};
+
     // ---- parameters: written by the UI thread, read by the audio thread
     std::atomic<float> masterGain{1.f}, masterBalance{0.f}, echo{0.f};
     std::atomic<float> inGain[kMaxInputs], inBalance[kMaxInputs];
@@ -60,6 +117,8 @@ public:
         clipHoldFrames_ = 0;
         meterFrames_ = 0;
         test_ = false;
+        for (auto &f : eq_) { f.reset(); f.identity(); }
+        eqDirty_ = true; // force a redesign
     }
 
     int sampleRate() const { return sampleRate_; }
@@ -95,7 +154,8 @@ public:
             curL_[i] = tL; curR_[i] = tR;
             peak_[i] = std::max(peak, peak_[i] * decay(numFrames));
         }
-        // master gain/balance, echo, limiter
+        updateEq();
+        // EQ, master gain/balance, echo, limiter
         const float g = masterGain.load(std::memory_order_relaxed);
         const float b = masterBalance.load(std::memory_order_relaxed);
         const float tL = g * leftGain(b), tR = g * rightGain(b);
@@ -106,7 +166,14 @@ public:
         float peak = 0.f;
         for (int k = 0; k < numFrames; k++) {
             mL_ += sL; mR_ += sR;
-            const float xl = mix[2 * k], xr = mix[2 * k + 1];
+            float xl = mix[2 * k], xr = mix[2 * k + 1];
+            if (eqOn_) {
+                for (int f = 0; f < 4; f++) {
+                    if (!eqActive_[f]) continue;
+                    xl = eq_[f].run(0, xl);
+                    xr = eq_[f].run(1, xr);
+                }
+            }
             const float dl = delayL_[dIdx_], dr = delayR_[dIdx_];
             delayL_[dIdx_] = xl + dl * feedback;
             delayR_[dIdx_] = xr + dr * feedback;
@@ -161,6 +228,37 @@ public:
     const std::vector<int> &starts() const { return starts_; }
 
 private:
+    Biquad eq_[4];
+    bool eqActive_[4] = {false, false, false, false};
+    bool eqOn_ = false;
+    float eqKey_[4] = {0, 0, 0, 0};
+    bool eqDirty_ = true; // no NaN sentinels: -ffast-math assumes NaN never happens
+
+    /** Redesigns a band only when its setting changed (cheap check per block). */
+    void updateEq() {
+        const float sr = static_cast<float>(sampleRate_);
+        const float want[4] = {lowCut.load(std::memory_order_relaxed) ? 1.f : 0.f,
+                               eqBassDb.load(std::memory_order_relaxed),
+                               eqPresenceDb.load(std::memory_order_relaxed),
+                               eqAirDb.load(std::memory_order_relaxed)};
+        for (int f = 0; f < 4; f++) {
+            if (!eqDirty_ && want[f] == eqKey_[f]) continue;
+            eqKey_[f] = want[f];
+            const bool active = std::fabs(want[f]) > 0.05f;
+            if (active && !eqActive_[f]) eq_[f].reset();
+            eqActive_[f] = active;
+            if (!active) continue;
+            switch (f) {
+                case 0: eq_[0].design(Biquad::HighPass, sr, kLowCutHz, 0.707f, 0.f); break;
+                case 1: eq_[1].design(Biquad::LowShelf, sr, kBassHz, 0.707f, want[1]); break;
+                case 2: eq_[2].design(Biquad::Peak, sr, kPresenceHz, 1.0f, want[2]); break;
+                default: eq_[3].design(Biquad::HighShelf, sr, kAirHz, 0.707f, want[3]); break;
+            }
+        }
+        eqDirty_ = false;
+        eqOn_ = eqActive_[0] || eqActive_[1] || eqActive_[2] || eqActive_[3];
+    }
+
     float decay(int numFrames) const { return std::pow(0.85f, numFrames / (0.004f * sampleRate_)); }
 
     void updateMeters(float peak, int numFrames) {

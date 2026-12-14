@@ -16,6 +16,13 @@ data class MixSettings(
     val videoBalance: Float = 0f,
     /** Shift of the phone's music audio relative to the TV picture (Cast only). + = music later. */
     val syncOffsetMs: Int = 0,
+    /** Voice EQ in dB (bass shelf 150 Hz, presence 2.5 kHz, air shelf 8 kHz) and an 80 Hz low cut. */
+    val eqBassDb: Float = 0f,
+    val eqPresenceDb: Float = 0f,
+    val eqAirDb: Float = 0f,
+    val lowCut: Boolean = true,
+    /** While casting: [CastAudio.MIX] = TV silent, phone mixes music + voice; [CastAudio.TV] = TV plays the song. */
+    val castAudio: CastAudio = CastAudio.MIX,
 ) {
     companion object {
         const val MIC_MIN_DB = -20f
@@ -23,7 +30,15 @@ data class MixSettings(
         const val VIDEO_MIN_DB = -30f
         const val VIDEO_MAX_DB = 12f
         const val SYNC_MAX_MS = 1500
+        const val EQ_MAX_DB = 12f
     }
+}
+
+enum class CastAudio {
+    /** The TV shows the picture only; the phone mixes the song with the voice (lowest voice delay, full control). */
+    MIX,
+    /** The TV plays the song with its own sound; the phone only amplifies the mic (with EQ) to its speakers. */
+    TV,
 }
 
 data class AppSettings(
@@ -52,6 +67,11 @@ object Prefs {
             videoGainDb = sp.getFloat("videoGainDb", d.videoGainDb),
             videoBalance = sp.getFloat("videoBalance", d.videoBalance),
             syncOffsetMs = sp.getInt("syncOffsetMs", d.syncOffsetMs),
+            eqBassDb = sp.getFloat("eqBassDb", d.eqBassDb),
+            eqPresenceDb = sp.getFloat("eqPresenceDb", d.eqPresenceDb),
+            eqAirDb = sp.getFloat("eqAirDb", d.eqAirDb),
+            lowCut = sp.getBoolean("lowCut", d.lowCut),
+            castAudio = runCatching { CastAudio.valueOf(sp.getString("castAudio", null)!!) }.getOrDefault(d.castAudio),
         )
         _routing.value = RoutingSettings.fromJson(sp.getString("routing", null))
         val a = AppSettings()
@@ -71,6 +91,11 @@ object Prefs {
             .putFloat("videoGainDb", m.videoGainDb)
             .putFloat("videoBalance", m.videoBalance)
             .putInt("syncOffsetMs", m.syncOffsetMs)
+            .putFloat("eqBassDb", m.eqBassDb)
+            .putFloat("eqPresenceDb", m.eqPresenceDb)
+            .putFloat("eqAirDb", m.eqAirDb)
+            .putBoolean("lowCut", m.lowCut)
+            .putString("castAudio", m.castAudio.name)
             .apply()
     }
 

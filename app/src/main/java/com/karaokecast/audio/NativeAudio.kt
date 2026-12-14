@@ -11,6 +11,8 @@ object NativeAudio {
     @JvmStatic external fun nativeStart(): Boolean
     @JvmStatic external fun nativeStop()
     @JvmStatic external fun nativeSetMaster(gain: Float, balance: Float, echo: Float)
+    /** Voice EQ: bass shelf 150 Hz, presence peak 2.5 kHz, air shelf 8 kHz (dB), and an 80 Hz low cut. */
+    @JvmStatic external fun nativeSetEq(bassDb: Float, presenceDb: Float, airDb: Float, lowCut: Boolean)
     @JvmStatic external fun nativeSetInput(index: Int, gain: Float, balance: Float)
     @JvmStatic external fun nativeSetOutput(index: Int, gain: Float)
 
