@@ -100,58 +100,13 @@ class LiveMixer(private val context: Context) {
             main.join(3000)
         }
 
-        @SuppressLint("MissingPermission")
         private fun openInput(dev: AudioDev, sampleRate: Int, frames: Int): Pair<In?, String?> {
-            var call = false
-            if (dev.needsCallMode) {
-                call = BluetoothCallAudio.acquire(context, dev.info!!)
-                if (!call) return null to "Couldn't connect to the Bluetooth mic"
-            }
-            val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val source = when {
-                dev.isBluetooth -> MediaRecorder.AudioSource.MIC
-                Build.VERSION.SDK_INT >= 29 -> MediaRecorder.AudioSource.VOICE_PERFORMANCE
-                else -> MediaRecorder.AudioSource.MIC
-            }
-            fun build(src: Int) = runCatching {
-                AudioRecord.Builder()
-                    .setAudioSource(src)
-                    .setAudioFormat(
-                        AudioFormat.Builder().setSampleRate(sampleRate)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
-                    )
-                    .setBufferSizeInBytes(max(minBuf, frames * 2 * 4))
-                    .build()
-                    .takeIf { it.state == AudioRecord.STATE_INITIALIZED }
-            }.getOrNull()
-            val rec = build(source) ?: build(MediaRecorder.AudioSource.MIC)
-            if (rec == null) {
-                if (call) BluetoothCallAudio.release(context)
-                return null to "Couldn't open this mic (another app may be using it)"
-            }
-            dev.info?.let { rec.preferredDevice = it }
-            return In(dev, rec, call) to null
+            val (o, err) = AudioIo.openInput(context, dev, sampleRate, frames)
+            return o?.let { In(dev, it.record, it.usesCallLink) } to err
         }
 
-        private fun openOutput(dev: AudioDev, sampleRate: Int, frames: Int): Out? = runCatching {
-            val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
-            val t = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder().setSampleRate(sampleRate).setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build()
-                )
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(max(minBuf, frames * 2 * 4 * 2))
-                .build()
-            dev.info?.let { t.preferredDevice = it }
-            Out(dev, t, frames)
-        }.getOrNull()
+        private fun openOutput(dev: AudioDev, sampleRate: Int, frames: Int): Out? =
+            AudioIo.openOutput(dev, sampleRate, frames)?.let { Out(dev, it, frames) }
 
         private fun routedNote(dev: AudioDev, routedId: Int?, routedName: () -> String?): String? {
             val want = dev.info ?: return routedName()?.let { "Using $it" }
@@ -161,9 +116,7 @@ class LiveMixer(private val context: Context) {
 
         private fun run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val am = context.getSystemService(AudioManager::class.java)
-            val sampleRate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 48000
-            val frames = (am.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: 256).coerceIn(64, 1024)
+            val (sampleRate, frames) = AudioIo.params(context)
 
             val inStatus = HashMap<String, InputStatus>()
             val outStatus = HashMap<String, OutputStatus>()
@@ -209,7 +162,7 @@ class LiveMixer(private val context: Context) {
                         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
                         val b = FloatArray(frames * 2)
                         while (!stopRequested) {
-                            o.ring.trimTo(frames * 2 * 6) // never let more than ~6 blocks queue up
+                            o.ring.trimTo(frames * 2 * AudioIo.OUT_QUEUE_BLOCKS) // never let more than a few blocks queue up
                             val n = o.ring.read(b, frames * 2, 50)
                             if (n <= 0) continue
                             val target = outputParams[o.dev.key] ?: 1f

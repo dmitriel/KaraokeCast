@@ -21,6 +21,9 @@ along. Your **microphone is amplified and mixed with the song's audio** on the p
   For each speaker you choose whether it plays the mic, the music or both, and set its own level and a
   music delay to line it up with the others. Devices that connect or disconnect are picked up
   automatically, and every device shows a live status.
+- **Voice-delay test** (Mics & speakers → *Measure voice delay*): choose a mic and a speaker. The app
+  plays 6 short chirps and finds them in the mic recording, then shows the real mic → speaker delay in
+  ms with a verdict. It runs exactly the live mixer's audio path, so the number is what a singer hears.
 - **Pre-download** single videos, whole playlists or the queue. The app first checks the size of
   every item. Small downloads start right away. A **warning dialog** appears when the total is over your
   limit (Library → Settings, 100 MB…5 GB, default 500 MB), and the download is blocked when it won't fit
@@ -78,6 +81,8 @@ The phone can also run a hotspot that the Chromecast joins.
 | `yt/Http.kt` | chunked range fetching of googlevideo streams (avoids throttling) |
 | `server/MediaServer.kt` | in-app HTTP server with Range support; serves files or proxies YouTube to the TV |
 | `player/Karaoke.kt` | engine: queue, local/Cast modes, TV↔phone sync, music on several speakers |
+| `audio/LatencyTest.kt` | chirp-based mic → speaker delay measurement (unit-tested detector) |
+| `audio/AudioIo.kt` | opens mics/speakers identically for the mixer and the test |
 | `audio/LiveMixer.kt` | real-time multi-mic → multi-speaker voice mixer: per-device level/balance, echo, meters |
 | `audio/AudioDevices.kt` | live list of mics/speakers (USB, wired, Bluetooth, HDMI…) |
 | `audio/BluetoothCallAudio.kt` | turns on a Bluetooth headset's mic link (SCO / LE Audio) |

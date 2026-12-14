@@ -15,6 +15,11 @@ import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.SettingsInputComponent
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -86,6 +91,14 @@ fun RoutingCard() {
         if (enabled.count { routing.output(it.key).music } > 1) Hint(false,
             "Speakers lag by different amounts. If the music on two speakers sounds like an echo, open that " +
                 "speaker and adjust its music delay.")
+
+        var showTest by remember { mutableStateOf(false) }
+        OutlinedButton(onClick = { showTest = true }, modifier = Modifier.padding(top = 8.dp)) {
+            Icon(Icons.Default.Timer, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Measure voice delay")
+        }
+        if (showTest) LatencyDialog(onDismiss = { showTest = false })
     }
 }
 

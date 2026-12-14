@@ -37,6 +37,7 @@ import com.karaokecast.audio.Dsp
 import com.karaokecast.audio.GainBalanceAudioProcessor
 import com.karaokecast.audio.AudioDev
 import com.karaokecast.audio.AudioDevices
+import com.karaokecast.audio.LatencyTest
 import com.karaokecast.audio.LiveMixer
 import com.karaokecast.audio.MixPlan
 import com.karaokecast.data.RoutingSettings
@@ -157,7 +158,7 @@ object Karaoke {
         scope.launch {
             combine(Prefs.mix, Prefs.routing, AudioDevices.inputs, AudioDevices.outputs) { m, r, i, o ->
                 Route(m, r, i, o)
-            }.collect { applyRouting(it.mix, it.routing, it.inputs, it.outputs) }
+            }.collect { lastRoute = it; applyRouting(it.mix, it.routing, it.inputs, it.outputs) }
         }
         scope.launch {
             while (isActive) {
@@ -180,6 +181,9 @@ object Karaoke {
     /** Mixer restarts can block for a moment (e.g. Bluetooth mic connecting), so they run off the UI thread. */
     private val mixerExec = Executors.newSingleThreadExecutor()
     private var micWanted = false
+    private var lastRoute: Route? = null
+    /** True while the latency test owns the mic and speaker. */
+    @Volatile private var testing = false
     private var primaryKey: String? = "unset"
     /** Extra music delay of the output the main player feeds (its "zero" for the other outputs). */
     private var primaryDelayMs = 0
@@ -240,7 +244,7 @@ object Karaoke {
         mic.outputParams = outs.associate { it.key to Dsp.dbToLinear(r.output(it.key).gainDb) }
         val canRecord = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        val plan = if (m.micEnabled && canRecord) MixPlan(
+        val plan = if (m.micEnabled && canRecord && !testing) MixPlan(
             inputs = ins.filter { r.input(it.key).enabled },
             outputs = outs.filter { r.output(it.key).let { c -> c.enabled && c.mic } },
         ) else null
@@ -279,6 +283,28 @@ object Karaoke {
             a.proc.gain = master * Dsp.dbToLinear(cfg.gainDb)
             a.proc.balance = m.videoBalance
             a.delayMs = cfg.delayMs
+        }
+    }
+
+    /**
+     * Measures the real mic → speaker delay of [input] → [output]. Music and the live mic pause
+     * for the ~8 s test, then everything resumes as it was. Results arrive in LatencyTest.state.
+     */
+    fun runLatencyTest(input: AudioDev, output: AudioDev) {
+        if (testing) return
+        testing = true
+        LatencyTest.markStarting()
+        rmc?.pause() ?: exo.pause()
+        lastRoute?.let { applyRouting(it.mix, it.routing, it.inputs, it.outputs) } // stops the live mixer
+        mixerExec.execute {
+            try {
+                LatencyTest.run(appCtx, input, output)
+            } finally {
+                scope.launch {
+                    testing = false
+                    lastRoute?.let { applyRouting(it.mix, it.routing, it.inputs, it.outputs) }
+                }
+            }
         }
     }
 
