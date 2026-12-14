@@ -32,6 +32,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -99,6 +104,7 @@ fun RoutingCard() {
             Text("Measure voice delay")
         }
         if (showTest) LatencyDialog(onDismiss = { showTest = false })
+        BatteryRow()
     }
 }
 
@@ -139,7 +145,7 @@ private fun InputRow(dev: AudioDev, cfg: InputConfig, st: InputStatus?, micOn: B
         !cfg.enabled || !micOn -> null
         st == null -> "Starting…"
         st.note != null -> st.note
-        st.active -> "Live"
+        st.active -> if (st.fastPath) "Live · fast path" else "Live"
         else -> "Not available"
     }
     DeviceHeader(dev, cfg.enabled, { on -> Prefs.updateInput(dev.key) { it.copy(enabled = on) } },
@@ -168,6 +174,15 @@ private fun OutputRow(dev: AudioDev, cfg: OutputConfig, st: OutputStatus?, micOn
         status, statusWarn = status != null)
     if (!cfg.enabled) return
     Column(Modifier.padding(start = 12.dp)) {
+        if (cfg.mic && micOn && st?.active == true) Text(
+            buildList {
+                add(if (st.fastPath) "Fast path" else "Shared path")
+                add("buffer %.1f ms".format(st.bufferMs))
+                if (st.latencyMs >= 0) add("output ~%.0f ms".format(st.latencyMs))
+                if (st.underruns > 0) add("${st.underruns} glitches")
+            }.joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall, modifier = Modifier.alpha(0.7f),
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(selected = cfg.mic, onClick = { Prefs.updateOutput(dev.key) { it.copy(mic = !it.mic) } },
                 label = { Text("Mic") })
@@ -195,4 +210,20 @@ private fun DelayControl(ms: Int, onChange: (Int) -> Unit) {
             valueRange = -max.toFloat()..max.toFloat(), modifier = Modifier.weight(1f))
         IconButton(onClick = { onChange((ms + 10).coerceAtMost(max)) }) { Icon(Icons.Default.Add, "Later") }
     }
+}
+
+/** Shows whether Android may throttle the app in the background, with a button to lift it. */
+@Composable
+private fun BatteryRow() {
+    val ctx = LocalContext.current
+    var unrestricted by remember { mutableStateOf(isUnrestricted(ctx)) }
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) unrestricted = isUnrestricted(ctx) }
+        owner.lifecycle.addObserver(obs)
+        onDispose { owner.lifecycle.removeObserver(obs) }
+    }
+    if (unrestricted) return
+    Hint(true, "Battery optimization is on: Android may slow the app down with the screen off, causing dropouts.")
+    OutlinedButton(onClick = { requestUnrestricted(ctx) }) { Text("Allow unrestricted battery use") }
 }

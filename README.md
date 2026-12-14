@@ -47,13 +47,23 @@ seconds late, which makes karaoke impossible. The app splits the work instead:
 - The **TV is the master clock**. Several times a second the app compares the Chromecast position
   with the local audio and re-aligns the audio if it drifts more than ~180 ms. Use the *TV sync*
   slider to fine-tune lip sync, because the TV's own picture processing adds delay.
-- The mic path is `AudioRecord(VOICE_PERFORMANCE)` → DSP → a low-latency `AudioTrack`. On wired or USB
-  output the voice delay is a few tens of milliseconds.
-- **Several outputs at once.** The live voice mix gets its own low-latency track on each output. Each
+- The **voice path is native C++ on [Oboe](https://github.com/google/oboe)** (AAudio, MMAP exclusive
+  "fast path" where the phone allows it). Everything happens in one real-time callback of the main
+  speaker: read every mic (stale mic audio is dropped), mix, and write every speaker. No extra threads
+  or queues. Streams open at the main speaker's native rate, so USB devices don't get resampled when
+  they don't need it. Oboe's latency tuner keeps each speaker's buffer at the minimum and only grows
+  it after a glitch. Each speaker's status shows its path, buffer and glitch count. On a wired or USB-C
+  adapter the voice delay is typically 10–25 ms, depending on the phone.
+- **Performance settings.** While the mic is live the app keeps the screen on and asks Android for
+  sustained CPU performance plus an audio CPU boost (ADPF hint). A foreground service holds a CPU wake
+  lock and a low-latency Wi-Fi lock for the Cast stream. The first time the mic starts, the app asks to
+  be exempt from battery optimization, so Android doesn't throttle it with the screen off. The same
+  option is in *Mics & speakers*.
+- **Several outputs at once.** The live voice mix goes to every chosen speaker from the same callback.
+  Speakers on a different clock (e.g. Bluetooth) can glitch now and then as the clocks drift. Each
   extra output that plays music gets its own audio player. That player stays within ~20 ms of the main
   clock (the TV, or the phone's video player) by nudging its playback speed, or by seeking when it's far off.
-- **Several mics at once.** The first mic sets the pace, and the others feed in through short buffers.
-  Whether a phone can record from two mics at the same time depends on its hardware. USB mics plus the
+- **Several mics at once.** All mics are read inside the same callback. Whether a phone can record from two mics at the same time depends on its hardware. USB mics plus the
   phone's own mic usually work. When Android won't open a mic alongside the others, its status line says so.
 - **Bluetooth mics** only work in the headset's "call mode" (SCO / LE Audio). While one is in use, that
   headset plays low-quality mono audio, and the app warns about this.
@@ -62,11 +72,15 @@ seconds late, which makes karaoke impossible. The app splits the work instead:
 - Without a Chromecast, everything plays on the phone (video on screen, same mixer).
 
 ## Build
-Requirements: JDK 17+ and the Android SDK (platform 35, build-tools 35.0.0).
+Requirements: JDK 17+ and the Android SDK (platform 35, build-tools 35.0.0, NDK 27.2.12479018, CMake 3.22.1).
 ```bash
 ./gradlew assembleDebug
 ```
-The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. The native mixer core also has host
+tests that need no device:
+```bash
+g++ -std=c++17 -O2 -Iapp/src/main/cpp app/src/main/cpp/tests/core_test.cpp -o core_test && ./core_test
+```
 
 **Prebuilt APKs:** every push to `main` is built by GitHub Actions. Download the APK from the run's
 *Artifacts* section on the Actions tab. Pushing a tag like `v1.0` also publishes a GitHub Release with
@@ -82,8 +96,11 @@ The phone can also run a hotspot that the Chromecast joins.
 | `server/MediaServer.kt` | in-app HTTP server with Range support; serves files or proxies YouTube to the TV |
 | `player/Karaoke.kt` | engine: queue, local/Cast modes, TV↔phone sync, music on several speakers |
 | `audio/LatencyTest.kt` | chirp-based mic → speaker delay measurement (unit-tested detector) |
-| `audio/AudioIo.kt` | opens mics/speakers identically for the mixer and the test |
-| `audio/LiveMixer.kt` | real-time multi-mic → multi-speaker voice mixer: per-device level/balance, echo, meters |
+| `cpp/Engine.cpp` | Oboe streams: full-duplex callback, latency tuning, device status, JNI |
+| `cpp/MixerCore.h` | real-time mix: per-mic level/balance, echo, master gain/balance, meters, latency-test mode |
+| `audio/NativeAudio.kt` | JNI bridge to the engine |
+| `audio/LiveMixer.kt` | picks devices for the engine, Bluetooth mic links, settings and status for the UI |
+| `ui/Performance.kt` | keep-screen-on, sustained performance, battery-optimization exemption |
 | `audio/AudioDevices.kt` | live list of mics/speakers (USB, wired, Bluetooth, HDMI…) |
 | `audio/BluetoothCallAudio.kt` | turns on a Bluetooth headset's mic link (SCO / LE Audio) |
 | `data/Routing.kt` | which devices are on and their per-device settings |

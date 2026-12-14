@@ -10,7 +10,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.net.wifi.WifiManager
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -30,13 +32,28 @@ import kotlinx.coroutines.launch
 class PlaybackService : Service() {
     private val scope = MainScope()
     private var currentType = -1
+    private var cpuLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    @android.annotation.SuppressLint("MissingPermission") // checked in hasNotificationPermission()
+    // MissingPermission: checked in hasNotificationPermission(). WakelockTimeout: the locks live exactly
+    // as long as this foreground service and are released in onDestroy().
+    @android.annotation.SuppressLint("MissingPermission", "WakelockTimeout")
     override fun onCreate() {
         super.onCreate()
         running = true
+        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+        // Keep the CPU awake (screen off) and Wi-Fi in low-latency mode for the Chromecast stream.
+        cpuLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KaraokeCast:playback").apply {
+            setReferenceCounted(false); acquire()
+        }
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        @Suppress("DEPRECATION")
+        wifiLock = wifi.createWifiLock(
+            if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+            "KaraokeCast:cast",
+        ).apply { setReferenceCounted(false); acquire() }
         scope.launch {
             combine(Karaoke.state, Karaoke.mic.running) { s, m -> s to m }.collect { (s, m) ->
                 if (hasNotificationPermission()) {
@@ -102,6 +119,8 @@ class PlaybackService : Service() {
     override fun onDestroy() {
         running = false
         scope.cancel()
+        runCatching { cpuLock?.release() }
+        runCatching { wifiLock?.release() }
         super.onDestroy()
     }
 

@@ -129,7 +129,7 @@ private fun ResultView(r: LatencyResult) {
         style = MaterialTheme.typography.bodySmall)
     Text("Each: " + r.samplesMs.joinToString(", ") { "${it.roundToInt()}" } + " ms",
         style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-    Text("Includes about 3 ms per metre between speaker and mic, and the app's ${"%.1f".format(r.blockMs)} ms " +
-        "audio block. A spread over ~10 ms means the delay is jumping around; try closing other apps.",
+    Text("Includes about 3 ms per metre between speaker and mic, and the app's ${"%.1f".format(r.blockMs)} ms speaker " +
+        "buffer. A spread over ~10 ms means the delay is jumping around; try closing other apps.",
         style = MaterialTheme.typography.bodySmall)
 }

@@ -118,6 +118,7 @@ fun MainScreen(vm: MainViewModel) {
         }
     }
     DownloadDialogs(vm)
+    PerformanceSetup()
 }
 
 @Composable

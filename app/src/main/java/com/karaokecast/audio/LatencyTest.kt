@@ -1,8 +1,6 @@
 package com.karaokecast.audio
 
 import android.content.Context
-import android.media.AudioTrack
-import android.os.Process
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,9 +33,9 @@ sealed interface LatencyState {
 
 /**
  * Measures the real voice delay: a short chirp is played on the chosen speaker, recorded by the
- * chosen mic and found by cross-correlation. The test runs the live mixer's exact path: the same
- * mic and speaker settings, the same block size, and the same output queue. Each chirp is inserted
- * where the mixer would put the voice sample that started that mic block. The result therefore
+ * chosen mic and found by cross-correlation. The test runs inside the native live mixer (same
+ * streams, buffers and callback); each chirp is inserted where the mixer would put the voice
+ * sample that started that mic block. The result therefore
  * matches what a singer hears, including the ~3 ms per metre between speaker and mic.
  */
 object LatencyTest {
@@ -60,98 +58,55 @@ object LatencyTest {
     /** Blocks for ~8 s. Run it on a background thread while the live mixer is stopped. */
     fun run(context: Context, input: AudioDev, output: AudioDev) {
         _state.value = LatencyState.Running(0, CHIRPS, "Opening devices…")
-        val (sr, frames) = AudioIo.params(context)
-        val (opened, err) = AudioIo.openInput(context, input, sr, frames)
-        if (opened == null) {
-            _state.value = LatencyState.Failed(err ?: "Couldn't open the mic")
+        val bt = input.needsCallMode
+        if (bt && !BluetoothCallAudio.acquire(context, input.info!!)) {
+            _state.value = LatencyState.Failed("Couldn't connect to the Bluetooth mic")
             return
         }
-        val track = AudioIo.openOutput(output, sr, frames)
-        if (track == null) {
-            release(context, opened, null)
-            _state.value = LatencyState.Failed("Couldn't open the speaker")
-            return
-        }
-        val record = opened.record
-        val chirp = chirp(sr)
-        val spacing = sr // one chirp per second
-        val warmUp = sr / 2
-        val total = warmUp + CHIRPS * spacing + sr / 2
-        val rec = FloatArray(total + frames)
-        val starts = ArrayList<Int>()
-        val ring = FloatRing(frames * 2 * 16)
-        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
-        val writer = Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val b = FloatArray(frames * 2)
-            while (!stop.get()) {
-                ring.trimTo(frames * 2 * AudioIo.OUT_QUEUE_BLOCKS)
-                val n = ring.read(b, frames * 2, 50)
-                if (n > 0) track.write(b, 0, n, AudioTrack.WRITE_BLOCKING)
-            }
-        }, "LatencyTest-out")
         try {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            record.startRecording()
-            track.play()
-            writer.start()
-            val pcm = ShortArray(frames)
-            val out = FloatArray(frames * 2)
-            var pos = 0
-            var nextChirp = warmUp
-            var chirpIdx = -1
-            while (pos < total) {
-                val n = record.read(pcm, 0, frames)
-                if (n < 0) throw IllegalStateException("The mic stopped (error $n)")
-                if (n == 0) continue
-                for (k in 0 until n) rec[pos + k] = pcm[k] / 32768f
-                java.util.Arrays.fill(out, 0f)
-                // Like the mixer: the block made now carries the voice that started at mic sample [pos].
-                if (chirpIdx < 0 && starts.size < CHIRPS && pos + n > nextChirp) {
-                    chirpIdx = 0
-                    starts += pos
-                    nextChirp += spacing
-                    _state.value = LatencyState.Running(starts.size, CHIRPS, "Chirp ${starts.size} of $CHIRPS")
+            // Same native engine, buffers and devices as live singing, so the result is what a singer hears.
+            val sr = NativeAudio.nativeOpen(intArrayOf(input.info?.id ?: 0), booleanArrayOf(bt), intArrayOf(output.info?.id ?: 0))
+            if (sr == 0) {
+                _state.value = LatencyState.Failed("Couldn't open the mic and speaker")
+                return
+            }
+            val chirp = chirp(sr)
+            val total = sr / 2 + CHIRPS * sr + sr / 2
+            NativeAudio.nativeArmTest(chirp, sr / 2, sr, CHIRPS, total)
+            if (!NativeAudio.nativeStart()) {
+                _state.value = LatencyState.Failed("Couldn't start audio")
+                return
+            }
+            var bufferMs = 0.0
+            val deadline = System.nanoTime() + (total.toLong() * 1_000_000_000L / sr) + 5_000_000_000L
+            while (true) {
+                val p = NativeAudio.nativeTestProgress()
+                if (p == -1) break
+                if (p == -2) { _state.value = LatencyState.Failed("Audio stopped: was a device disconnected?"); return }
+                if (System.nanoTime() > deadline) { _state.value = LatencyState.Failed("The mic isn't delivering sound"); return }
+                EngineStatus.parse(NativeAudio.nativeStatus()).outputs.firstOrNull()?.let {
+                    bufferMs = it.bufferFrames * 1000.0 / sr
                 }
-                if (chirpIdx >= 0) {
-                    var k = 0
-                    while (k < n && chirpIdx < chirp.size) {
-                        out[2 * k] = chirp[chirpIdx]
-                        out[2 * k + 1] = chirp[chirpIdx]
-                        k++; chirpIdx++
-                    }
-                    if (chirpIdx >= chirp.size) chirpIdx = -1
-                }
-                ring.write(out, n * 2)
-                pos += n
+                _state.value = LatencyState.Running(p, CHIRPS, if (p == 0) "Listening…" else "Chirp $p of $CHIRPS")
+                Thread.sleep(50)
             }
             _state.value = LatencyState.Running(CHIRPS, CHIRPS, "Analysing…")
+            val rec = NativeAudio.nativeTestCapture()
+            val starts = NativeAudio.nativeTestStarts().filter { it >= 0 }
+            NativeAudio.nativeStop()
             val window = (sr * WINDOW_SEC).toInt()
-            val found = starts.mapNotNull { s -> locate(rec, minOf(pos, rec.size), s, window, chirp) }
-                .map { it * 1000.0 / sr }
+            val found = starts.mapNotNull { s -> locate(rec, rec.size, s, window, chirp) }.map { it * 1000.0 / sr }
             _state.value = if (found.size < 3) LatencyState.Failed(
                 "The mic only heard ${found.size} of $CHIRPS chirps. Turn the speaker up, move the mic closer " +
                     "to it, and keep the room quiet."
-            ) else LatencyState.Done(
-                LatencyResult(input.label, output.label, found, CHIRPS, frames * 1000.0 / sr)
-            )
+            ) else LatencyState.Done(LatencyResult(input.label, output.label, found, CHIRPS, bufferMs))
         } catch (e: Exception) {
             Log.w(TAG, "latency test failed", e)
             _state.value = LatencyState.Failed(e.message ?: "Test failed")
         } finally {
-            stop.set(true)
-            ring.close()
-            runCatching { writer.join(500) }
-            release(context, opened, track)
+            NativeAudio.nativeStop()
+            if (bt) BluetoothCallAudio.release(context)
         }
-    }
-
-    private fun release(context: Context, input: OpenedInput, track: AudioTrack?) {
-        runCatching { input.record.stop() }
-        runCatching { input.record.release() }
-        if (input.usesCallLink) BluetoothCallAudio.release(context)
-        runCatching { track?.pause(); track?.flush() }
-        runCatching { track?.release() }
     }
 
     /** A 6 ms 1.5→6 kHz sweep with a Hann window: easy to find precisely, even in a noisy room. */
