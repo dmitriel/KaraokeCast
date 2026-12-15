@@ -2,8 +2,8 @@
 //
 // One real-time thread does everything: the data callback of the first output ("primary").
 // In each callback it:
-//   1. reads every mic without blocking, after dropping any backlog beyond one burst
-//      (so a hiccup never leaves extra delay behind),
+//   1. reads everything every mic has, without blocking, into that mic's small FIFO
+//      (InputFifo.h), which smooths out burst-size and clock differences and trims any backlog,
 //   2. mixes them (MixerCore),
 //   3. writes the mix to the primary output directly and, without blocking, to every other
 //      output.
@@ -14,11 +14,13 @@
 #include <android/log.h>
 #include <jni.h>
 #include <oboe/Oboe.h>
+#include <oboe/OboeExtensions.h>
 
 #include <memory>
 #include <mutex>
 #include <vector>
 
+#include "InputFifo.h"
 #include "MixerCore.h"
 
 #define LOG_TAG "KaraokeEngine"
@@ -33,9 +35,11 @@ namespace {
 struct InputSlot {
     std::shared_ptr<AudioStream> stream;
     int requestedId = 0;
+    bool shared = false;
     std::atomic<bool> dead{false};
     std::vector<int16_t> pcm;
     std::vector<float> buf;
+    karaoke::InputFifo fifo;
 };
 
 struct OutputSlot {
@@ -51,7 +55,8 @@ public:
     MixerCore core;
 
     /** Opens all streams (does not start them). Returns the sample rate, or 0 on failure. */
-    int open(const std::vector<int> &inIds, const std::vector<bool> &inBt, const std::vector<int> &outIds) {
+    int open(const std::vector<int> &inIds, const std::vector<bool> &inBt, const std::vector<bool> &inShared,
+             const std::vector<int> &outIds) {
         close();
         // Primary output first: it decides the sample rate (device native, no resampling).
         for (size_t o = 0; o < outIds.size() && o < karaoke::kMaxOutputs; o++) {
@@ -99,7 +104,8 @@ public:
         for (size_t i = 0; i < inIds.size() && i < karaoke::kMaxInputs; i++) {
             auto slot = std::make_unique<InputSlot>();
             slot->requestedId = inIds[i];
-            slot->stream = openInput(inIds[i], inBt[i]);
+            slot->shared = i < inShared.size() && inShared[i];
+            slot->stream = openInput(inIds[i], inBt[i], slot->shared);
             if (!slot->stream) slot->dead = true;
             inputs_.push_back(std::move(slot));
         }
@@ -111,6 +117,7 @@ public:
         for (auto &in : inputs_) {
             in->pcm.resize(static_cast<size_t>(maxFrames));
             in->buf.assign(static_cast<size_t>(maxFrames), 0.f);
+            in->fifo.configure(static_cast<size_t>(std::max(maxFrames * 4, sampleRate_ / 5))); // >= 200 ms
         }
         inPtrs_.resize(inputs_.size());
         core.configure(sampleRate_, static_cast<int>(inputs_.size()), maxFrames);
@@ -139,24 +146,19 @@ public:
         for (size_t i = 0; i < inputs_.size(); i++) {
             InputSlot &in = *inputs_[i];
             float *dst = in.buf.data();
-            int got = 0;
             if (in.stream && !in.dead) {
-                auto avail = in.stream->getAvailableFrames();
-                const int burst = in.stream->getFramesPerBurst();
-                if (avail && avail.value() > numFrames + burst) {
-                    int drop = avail.value() - numFrames - burst;
-                    while (drop > 0) {
-                        int chunk = std::min(drop, static_cast<int>(in.pcm.size()));
-                        auto r = in.stream->read(in.pcm.data(), chunk, 0);
-                        if (!r || r.value() <= 0) break;
-                        drop -= r.value();
-                    }
+                // Take everything the mic has (never blocks), then play from the FIFO.
+                const int cap = static_cast<int>(in.pcm.size());
+                for (int guard = 0; guard < 16; guard++) {
+                    auto r = in.stream->read(in.pcm.data(), cap, 0);
+                    if (!r || r.value() <= 0) break;
+                    in.fifo.push(in.pcm.data(), r.value());
+                    if (r.value() < cap) break;
                 }
-                auto r = in.stream->read(in.pcm.data(), numFrames, 0);
-                if (r) got = r.value();
-                for (int k = 0; k < got; k++) dst[k] = in.pcm[k] / 32768.f;
+                in.fifo.pop(dst, numFrames, in.stream->getFramesPerBurst());
+            } else {
+                std::fill(dst, dst + numFrames, 0.f);
             }
-            std::fill(dst + got, dst + numFrames, 0.f); // pad if the mic was short
             inPtrs_[i] = dst;
         }
         // 2. Mix.
@@ -183,7 +185,7 @@ public:
     }
 
     /** Packed for Kotlin: [running, sampleRate, masterLevel, clipping, nIn, nOut,
-     *  per input: active, level, routedDeviceId, exclusive,
+     *  per input: active, level, routedDeviceId, exclusive, secondsReceived, heardSound,
      *  per output: active, routedDeviceId, bufferFrames, xruns, latencyMs, exclusive] */
     std::vector<float> status() {
         std::vector<float> s{running_ ? 1.f : 0.f, static_cast<float>(sampleRate_), core.masterLevel.load(),
@@ -196,6 +198,8 @@ public:
             s.push_back(core.inLevel[i].load());
             s.push_back(ok ? static_cast<float>(in.stream->getDeviceId()) : 0.f);
             s.push_back(ok && in.stream->getSharingMode() == SharingMode::Exclusive ? 1.f : 0.f);
+            s.push_back(static_cast<float>(in.fifo.framesIn.load()) / static_cast<float>(sampleRate_));
+            s.push_back(in.fifo.heard.load() ? 1.f : 0.f);
         }
         for (auto &op : outputs_) {
             auto &o = *op;
@@ -215,7 +219,8 @@ public:
     bool running() const { return running_; }
 
 private:
-    std::shared_ptr<AudioStream> openInput(int deviceId, bool bluetooth) {
+    /** [shared] = skip the exclusive MMAP path (some phones' USB MMAP capture delivers only silence). */
+    std::shared_ptr<AudioStream> openInput(int deviceId, bool bluetooth, bool shared) {
         // Voice Performance = low-latency capture with no call-style processing (Android 10+).
         // Bluetooth headset mics need the plain voice-recognition-free Generic path.
         const InputPreset presets[] = {bluetooth ? InputPreset::Generic : InputPreset::VoicePerformance,
@@ -224,7 +229,7 @@ private:
             AudioStreamBuilder b;
             b.setDirection(Direction::Input)
                 ->setPerformanceMode(PerformanceMode::LowLatency)
-                ->setSharingMode(SharingMode::Exclusive)
+                ->setSharingMode(shared ? SharingMode::Shared : SharingMode::Exclusive)
                 ->setFormat(AudioFormat::I16)
                 ->setChannelCount(ChannelCount::Mono)
                 ->setSampleRate(sampleRate_)
@@ -235,7 +240,11 @@ private:
                 ->setFormatConversionAllowed(true)
                 ->setChannelConversionAllowed(true);
             std::shared_ptr<AudioStream> s;
-            if (b.openStream(s) == Result::OK) {
+            // MMAP on/off is process-wide in AAudio: switch it off only while opening this one mic.
+            if (shared) OboeExtensions::setMMapEnabled(false);
+            Result r = b.openStream(s);
+            if (shared) OboeExtensions::setMMapEnabled(true);
+            if (r == Result::OK) {
                 LOGI("input %d -> device %d, %d Hz, burst %d, preset %d, %s", deviceId, s->getDeviceId(),
                      s->getSampleRate(), s->getFramesPerBurst(), static_cast<int>(p),
                      s->getSharingMode() == SharingMode::Exclusive ? "exclusive" : "shared");
@@ -274,11 +283,12 @@ std::vector<bool> toBools(JNIEnv *env, jbooleanArray a) {
 extern "C" {
 
 JNIEXPORT jint JNICALL
-Java_com_karaokecast_audio_NativeAudio_nativeOpen(JNIEnv *env, jclass, jintArray inIds, jbooleanArray inBt, jintArray outIds) {
+Java_com_karaokecast_audio_NativeAudio_nativeOpen(JNIEnv *env, jclass, jintArray inIds, jbooleanArray inBt,
+                                                  jbooleanArray inShared, jintArray outIds) {
     std::lock_guard<std::mutex> l(gLock);
     gEngine.reset();
     auto e = std::make_unique<Engine>();
-    int sr = e->open(toInts(env, inIds), toBools(env, inBt), toInts(env, outIds));
+    int sr = e->open(toInts(env, inIds), toBools(env, inBt), toBools(env, inShared), toInts(env, outIds));
     if (sr > 0) gEngine = std::move(e);
     return sr;
 }

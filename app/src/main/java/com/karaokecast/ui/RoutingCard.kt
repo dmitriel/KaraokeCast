@@ -1,5 +1,6 @@
 package com.karaokecast.ui
 
+import android.media.AudioDeviceInfo
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -80,6 +81,7 @@ fun RoutingCard() {
             "A Bluetooth headset's mic only works in \"call mode\": while it's on, that headset plays " +
                 "low-quality mono sound and its voice delay is high. For singing, prefer wired or USB mics.",
         )
+        adapterMicHint(inputs, outputs)?.let { Hint(true, it) }
         val n = inputs.count { routing.input(it.key).enabled }
         if (n > 1) Hint(false, "Recording several mics at once depends on the phone. USB mics usually work together " +
             "with the phone's own mic. If a mic can't join, its status says so.")
@@ -229,4 +231,23 @@ private fun BatteryRow() {
     if (unrestricted) return
     Hint(true, "Battery optimization is on: Android may slow the app down with the screen off, causing dropouts.")
     OutlinedButton(onClick = { requestUnrestricted(ctx) }) { Text("Allow unrestricted battery use") }
+}
+
+/** Explains the usual reasons a 3.5 mm / USB-C adapter shows up as a speaker but not as a mic. */
+private fun adapterMicHint(inputs: List<AudioDev>, outputs: List<AudioDev>): String? {
+    val usbTypes = setOf(AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_ACCESSORY)
+    val usbOut = outputs.any { it.type in usbTypes }
+    val usbIn = inputs.any { it.type in usbTypes }
+    val wiredOut = outputs.any { it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+    val wiredIn = inputs.any { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+    return when {
+        usbOut && !usbIn -> "The USB-C adapter is connected, but Android reports no mic on it. Many adapters only " +
+            "offer a mic when one is plugged in at connection time. Plug the mic into the adapter first, then plug " +
+            "the adapter into the phone. The mic needs a 4-pole TRRS plug (CTIA wiring). 3-pole TRS mics need a " +
+            "TRRS adapter or splitter."
+        wiredOut && !wiredIn -> "Android sees headphones but no mic on the headphone jack or analog adapter. The mic " +
+            "needs a 4-pole TRRS plug (CTIA). Low-impedance (dynamic) mics often aren't detected; use a TRRS " +
+            "adapter or splitter with a mic input, then replug."
+        else -> null
+    }
 }

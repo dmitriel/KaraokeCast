@@ -6,6 +6,7 @@
 #include <deque>
 #include <vector>
 
+#include "../InputFifo.h"
 #include "../MixerCore.h"
 
 using karaoke::MixerCore;
@@ -161,7 +162,55 @@ static void testEq() {
     CHECK(std::fabs(d) < 0.2f, "low cut touched 1 kHz: %f dB", d);
 }
 
+/**
+ * A USB mic delivering 480-frame bursts (10 ms) on a slightly faster clock, into a speaker callback
+ * of 96 frames: after priming, the output must be continuous (no gaps) and the delay must stay bounded.
+ */
+static void testFifoUsbBursts() {
+    karaoke::InputFifo f;
+    f.configure(9600);
+    const int sr = 48000, n = 96, burst = 480;
+    double micClock = 0; // frames the mic "should" have produced
+    int64_t produced = 0, consumed = 0;
+    int16_t pcm[burst];
+    std::vector<float> out(n);
+    int gapsAfterPrime = 0;
+    bool primedSeen = false;
+    size_t maxBuffered = 0;
+    float value = 0.f;
+    for (int cb = 0; cb < sr * 10 / n; cb++) { // 10 s
+        micClock += n * 1.002; // mic clock 0.2% fast
+        while (produced + burst <= micClock) {
+            for (int k = 0; k < burst; k++) pcm[k] = 1000; // constant tone: easy to spot gaps
+            f.push(pcm, burst);
+            produced += burst;
+        }
+        f.pop(out.data(), n, burst);
+        consumed += n;
+        for (float v : out) {
+            if (v != 0.f) primedSeen = true;
+            else if (primedSeen) gapsAfterPrime++;
+            value = v;
+        }
+        maxBuffered = std::max(maxBuffered, f.buffered());
+    }
+    CHECK(primedSeen && value != 0.f, "fifo never played");
+    CHECK(gapsAfterPrime == 0, "fifo had %d silent frames after priming", gapsAfterPrime);
+    CHECK(maxBuffered <= static_cast<size_t>(2 * (burst + n) + n + burst), "fifo delay grew to %zu frames", maxBuffered);
+    CHECK(f.heard.load(), "fifo did not notice sound");
+}
+
+static void testFifoDetectsDigitalSilence() {
+    karaoke::InputFifo f;
+    f.configure(4800);
+    int16_t zeros[480] = {};
+    for (int i = 0; i < 50; i++) f.push(zeros, 480);
+    CHECK(!f.heard.load() && f.framesIn.load() == 24000, "silence detection wrong");
+}
+
 int main() {
+    testFifoUsbBursts();
+    testFifoDetectsDigitalSilence();
     testEq();
     testMixGainBalance();
     testMasterBalanceAndClip();

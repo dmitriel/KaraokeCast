@@ -111,6 +111,18 @@ object Prefs {
     fun updateOutput(key: String, f: (OutputConfig) -> OutputConfig) =
         updateRouting { r -> r.copy(outputs = r.outputs + (key to f(r.output(key)))) }
 
+    /** Carries settings saved under an old device key ([new] to [old] pairs) over to the new key, once. */
+    fun adoptLegacyKeys(inputs: List<Pair<String, String>>, outputs: List<Pair<String, String>>) {
+        if (!::sp.isInitialized) return
+        val r = _routing.value
+        val ins = r.inputs.toMutableMap()
+        val outs = r.outputs.toMutableMap()
+        var changed = false
+        for ((new, old) in inputs) if (new != old && new !in ins) ins.remove(old)?.let { ins[new] = it; changed = true }
+        for ((new, old) in outputs) if (new != old && new !in outs) outs.remove(old)?.let { outs[new] = it; changed = true }
+        if (changed) updateRouting { RoutingSettings(ins, outs) }
+    }
+
     fun updateApp(f: (AppSettings) -> AppSettings) {
         val a = f(_app.value)
         _app.value = a

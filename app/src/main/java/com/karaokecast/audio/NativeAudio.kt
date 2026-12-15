@@ -7,7 +7,10 @@ object NativeAudio {
     }
 
     /** Opens (not starts) the streams. Device id 0 = let Android choose. Returns the sample rate, 0 on failure. */
-    @JvmStatic external fun nativeOpen(inputIds: IntArray, inputIsBluetooth: BooleanArray, outputIds: IntArray): Int
+    /** [inputShared] = skip the exclusive MMAP path for that mic (fallback when it delivers only silence). */
+    @JvmStatic external fun nativeOpen(
+        inputIds: IntArray, inputIsBluetooth: BooleanArray, inputShared: BooleanArray, outputIds: IntArray,
+    ): Int
     @JvmStatic external fun nativeStart(): Boolean
     @JvmStatic external fun nativeStop()
     @JvmStatic external fun nativeSetMaster(gain: Float, balance: Float, echo: Float)
@@ -34,7 +37,13 @@ class EngineStatus(
     val inputs: List<In>,
     val outputs: List<Out>,
 ) {
-    class In(val active: Boolean, val level: Float, val deviceId: Int, val exclusive: Boolean)
+    class In(
+        val active: Boolean, val level: Float, val deviceId: Int, val exclusive: Boolean,
+        /** Seconds of audio the mic has delivered. */
+        val secondsIn: Float,
+        /** False while everything received was exact digital zeros. */
+        val heardSound: Boolean,
+    )
     class Out(val active: Boolean, val deviceId: Int, val bufferFrames: Int, val xruns: Int, val latencyMs: Float, val exclusive: Boolean)
 
     companion object {
@@ -43,7 +52,9 @@ class EngineStatus(
             val nIn = s[4].toInt()
             val nOut = s[5].toInt()
             var p = 6
-            val ins = List(nIn) { EngineStatus.In(s[p] > 0, s[p + 1], s[p + 2].toInt(), s[p + 3] > 0).also { p += 4 } }
+            val ins = List(nIn) {
+                EngineStatus.In(s[p] > 0, s[p + 1], s[p + 2].toInt(), s[p + 3] > 0, s[p + 4], s[p + 5] > 0).also { p += 6 }
+            }
             val outs = List(nOut) {
                 EngineStatus.Out(s[p] > 0, s[p + 1].toInt(), s[p + 2].toInt(), s[p + 3].toInt(), s[p + 4], s[p + 5] > 0)
                     .also { p += 6 }

@@ -1,6 +1,9 @@
 package com.karaokecast.audio
 
 import android.content.Context
+import android.media.AudioDeviceInfo
+import android.util.Log
+import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,9 +31,10 @@ data class VoiceEq(val bassDb: Float = 0f, val presenceDb: Float = 0f, val airDb
 
 /** Which mics go to which speakers. The first output drives the timing. */
 data class MixPlan(val inputs: List<AudioDev>, val outputs: List<AudioDev>) {
-    /** Two plans are the same if they use the same physical devices. */
+    /** Two plans are the same if they use the same physical devices. A plan that uses "Default"
+     *  also changes whenever devices come and go, because Android re-routes default streams. */
     val signature: String = (inputs.map { "i:${it.key}:${it.info?.id}" } + outputs.map { "o:${it.key}:${it.info?.id}" })
-        .joinToString(",")
+        .joinToString(",") + if ((inputs + outputs).any { it.isDefault }) "#${AudioDevices.generation}" else ""
 }
 
 /**
@@ -74,12 +78,21 @@ class LiveMixer(private val context: Context) {
     private var bluetoothLinks = 0
     private var poller: Thread? = null
     @Volatile private var polling = false
+    /** Restarts for the current plan, to stop retrying a device that keeps failing. */
+    private val restarts = ArrayDeque<Long>()
+    private val restartExec = Executors.newSingleThreadExecutor()
 
     /** Starts, restarts or stops the mixer so it matches [newPlan] (null = mic off). May block briefly. */
     @Synchronized
     fun apply(newPlan: MixPlan?) {
         val p = newPlan?.takeIf { it.inputs.isNotEmpty() && it.outputs.isNotEmpty() }
         if (p?.signature == plan?.signature) return
+        restarts.clear()
+        start(p)
+    }
+
+    @Synchronized
+    private fun start(p: MixPlan?) {
         stopEngine()
         plan = p
         if (p == null) {
@@ -102,12 +115,14 @@ class LiveMixer(private val context: Context) {
         val sr = NativeAudio.nativeOpen(
             usable.map { it.info?.id ?: 0 }.toIntArray(),
             usable.map { it.needsCallMode }.toBooleanArray(),
+            usable.map { needsSharedPath(it) }.toBooleanArray(),
             p.outputs.map { it.info?.id ?: 0 }.toIntArray(),
         )
         if (sr == 0) {
             _inputStatus.value = inNotes + usable.associate { it.key to InputStatus(false, note = "Couldn't open the audio devices") }
             _outputStatus.value = p.outputs.associate { it.key to OutputStatus(false, note = "Couldn't open the audio devices") }
             releaseBluetooth()
+            scheduleRestart(p, "open failed") // e.g. a USB adapter that is still settling after plug-in
             return
         }
         engineInputs = usable
@@ -116,16 +131,41 @@ class LiveMixer(private val context: Context) {
         if (!NativeAudio.nativeStart()) {
             stopEngine()
             _outputStatus.value = p.outputs.associate { it.key to OutputStatus(false, note = "Couldn't start audio") }
+            scheduleRestart(p, "start failed")
             return
         }
         _running.value = true
         polling = true
-        poller = Thread({ pollLoop(inNotes) }, "LiveMixer-status").also { it.start() }
+        val started = System.currentTimeMillis()
+        poller = Thread({ pollLoop(p, inNotes, started) }, "LiveMixer-status").also { it.start() }
+    }
+
+    /**
+     * Restarts [p] shortly, unless it was replaced meanwhile or it has already been restarted
+     * too often (then the status notes explain what's wrong). Used when Android disconnects a
+     * stream (devices plugged/unplugged, routing changes) and for the silent-mic fallback.
+     */
+    private fun scheduleRestart(p: MixPlan, why: String): Boolean {
+        val now = System.currentTimeMillis()
+        synchronized(this) {
+            while (restarts.isNotEmpty() && now - restarts.first() > RESTART_WINDOW_MS) restarts.removeFirst()
+            if (restarts.size >= MAX_RESTARTS) {
+                Log.w(TAG, "not restarting ($why): too many restarts")
+                return false
+            }
+            restarts.addLast(now)
+        }
+        Log.i(TAG, "restarting audio: $why")
+        restartExec.execute {
+            Thread.sleep(400) // let Android finish re-routing
+            synchronized(this) { if (plan === p) start(p) }
+        }
+        return true
     }
 
     private fun stopEngine() {
         polling = false
-        poller?.join(500)
+        poller?.takeIf { it !== Thread.currentThread() }?.join(500)
         poller = null
         if (engineOutputs.isNotEmpty()) NativeAudio.nativeStop()
         engineInputs = emptyList()
@@ -141,12 +181,35 @@ class LiveMixer(private val context: Context) {
         bluetoothLinks = 0
     }
 
-    private fun pollLoop(inNotes: Map<String, InputStatus>) {
+    private fun pollLoop(p: MixPlan, inNotes: Map<String, InputStatus>, started: Long) {
         while (polling) {
             val st = EngineStatus.parse(NativeAudio.nativeStatus())
             val ins = engineInputs
             val outs = engineOutputs
             if (!polling) break
+            val age = System.currentTimeMillis() - started
+
+            // Watchdog 1: Android closed a stream (device unplugged, re-routed, audio server restart).
+            val lostOutput = !st.running
+            val lostInput = st.inputs.any { !it.active }
+            if ((lostOutput || lostInput) && age > 300) {
+                if (scheduleRestart(p, if (lostOutput) "main speaker disconnected" else "a mic disconnected")) {
+                    polling = false
+                    _outputStatus.value = outs.associate { it.key to OutputStatus(false, note = "Reconnecting…") }
+                    break
+                }
+            }
+            // Watchdog 2: a mic that delivers nothing, or only exact digital zeros. Retry it once on
+            // Android's regular (non-MMAP) path, which fixes silent USB capture on some phones.
+            if (age > SILENCE_CHECK_MS) {
+                val silent = ins.zip(st.inputs).filter { (d, s) -> s.active && !s.heardSound && !d.needsCallMode }
+                val retry = silent.filter { (d, _) -> d.info != null && sharedPath.add(d.info.id) }
+                if (retry.isNotEmpty() && scheduleRestart(p, "silent mic, trying the regular path")) {
+                    polling = false
+                    break
+                }
+            }
+
             _running.value = st.running
             _level.value = st.masterLevel
             _clipping.value = st.clipping
@@ -155,6 +218,8 @@ class LiveMixer(private val context: Context) {
                     active = s.active, level = s.level, clipping = s.level > 0.85f, fastPath = s.exclusive,
                     note = when {
                         !s.active -> "Not available (disconnected, busy, or not allowed together with the others)"
+                        age > SILENCE_CHECK_MS && s.secondsIn < 0.1f -> "This mic isn't delivering any audio"
+                        age > SILENCE_CHECK_MS && !s.heardSound -> silentNote(d)
                         else -> routedNote(d, s.deviceId)
                     },
                 )
@@ -172,6 +237,13 @@ class LiveMixer(private val context: Context) {
             }
             Thread.sleep(100)
         }
+    }
+
+    private fun silentNote(d: AudioDev): String = when (d.type) {
+        AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_WIRED_HEADSET ->
+            "No sound at all from this input. Check that the mic plug is 4-pole TRRS, wired CTIA, and fully pushed " +
+                "in. A 3-pole (TRS) mic, or an OMTP-wired one, gives silence here. Then unplug and replug the adapter."
+        else -> "No sound at all from this mic (the phone may be blocking it; check the mic privacy toggle)"
     }
 
     private fun routedNote(dev: AudioDev, routedId: Int): String? {
@@ -192,6 +264,17 @@ class LiveMixer(private val context: Context) {
             val (g, b) = inputParams[d.key] ?: (1f to 0f)
             NativeAudio.nativeSetInput(i, g, b)
         }
+    }
+
+    companion object {
+        private const val TAG = "LiveMixer"
+        private const val SILENCE_CHECK_MS = 1500L
+        private const val MAX_RESTARTS = 4
+        private const val RESTART_WINDOW_MS = 20_000L
+        /** Device ids whose mic gave only silence on the MMAP path; they use the regular path from now on. */
+        private val sharedPath: MutableSet<Int> = java.util.Collections.synchronizedSet(HashSet())
+
+        fun needsSharedPath(d: AudioDev): Boolean = d.info?.id?.let { it in sharedPath } == true
     }
 
     private fun pushOutputs() {

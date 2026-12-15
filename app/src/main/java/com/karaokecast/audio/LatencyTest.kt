@@ -65,7 +65,10 @@ object LatencyTest {
         }
         try {
             // Same native engine, buffers and devices as live singing, so the result is what a singer hears.
-            val sr = NativeAudio.nativeOpen(intArrayOf(input.info?.id ?: 0), booleanArrayOf(bt), intArrayOf(output.info?.id ?: 0))
+            val sr = NativeAudio.nativeOpen(
+                intArrayOf(input.info?.id ?: 0), booleanArrayOf(bt),
+                booleanArrayOf(LiveMixer.needsSharedPath(input)), intArrayOf(output.info?.id ?: 0),
+            )
             if (sr == 0) {
                 _state.value = LatencyState.Failed("Couldn't open the mic and speaker")
                 return

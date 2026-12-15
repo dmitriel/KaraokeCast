@@ -241,6 +241,23 @@ object Karaoke {
         r.setStreamVolume(Dsp.dbToLinear(Prefs.mix.value.videoGainDb).toDouble().coerceIn(0.0, 1.0))
     }
 
+    /**
+     * The receiver keeps its stream-mute setting across songs, so a mute from "Phone mixes" mode
+     * can carry over and silence "TV plays the song" mode (or the reverse). Re-assert it every tick.
+     */
+    private fun enforceTvMute(r: RemoteMediaClient) {
+        val st = r.mediaStatus ?: return
+        if (r.mediaInfo == null) return
+        val wantMuted = Prefs.mix.value.castAudio != CastAudio.TV
+        if (st.isMute != wantMuted) {
+            Log.i(TAG, "TV stream mute was ${st.isMute}, setting $wantMuted")
+            r.setStreamMute(wantMuted)
+            if (!wantMuted) applyTvVolume()
+        } else if (!wantMuted && st.streamVolume < 0.01) {
+            applyTvVolume()
+        }
+    }
+
     private fun AuxPlayer.load(uri: Uri?) {
         source = uri
         player.stop()
@@ -677,6 +694,7 @@ object Karaoke {
     private fun syncToCast(r: RemoteMediaClient) {
         if (_state.value.status == Status.LOADING || _state.value.current == null) return
         if (r.mediaInfo == null && r.playerState == MediaStatus.PLAYER_STATE_UNKNOWN) return
+        enforceTvMute(r)
         val now = System.currentTimeMillis()
         val castPos = r.approximateStreamPosition
         val target = (castPos - Prefs.mix.value.syncOffsetMs - primaryDelayMs).coerceAtLeast(0)

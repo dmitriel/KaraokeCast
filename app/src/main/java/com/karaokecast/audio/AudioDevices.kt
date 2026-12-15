@@ -45,6 +45,11 @@ object AudioDevices {
 
     private lateinit var am: AudioManager
 
+    /** Bumped whenever the device list changes; plans that use "Default" restart on it, since
+     *  Android re-routes (and disconnects) default streams when a device comes or goes. */
+    @Volatile var generation = 0
+        private set
+
     private val INPUT_TYPES = setOf(
         TYPE_BUILTIN_MIC, TYPE_WIRED_HEADSET, TYPE_USB_DEVICE, TYPE_USB_HEADSET, TYPE_USB_ACCESSORY,
         TYPE_BLUETOOTH_SCO, TYPE_BLE_HEADSET, TYPE_LINE_ANALOG, TYPE_LINE_DIGITAL, TYPE_DOCK,
@@ -65,13 +70,29 @@ object AudioDevices {
     }
 
     fun refresh() {
-        _inputs.value = listOf(defaultIn) + am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        val ins = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
             .filter { it.type in INPUT_TYPES }.map { it.toDev(true) }.distinctBy { it.key }
-        _outputs.value = listOf(defaultOut) + am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .filter { it.type in OUTPUT_TYPES }.map { it.toDev(false) }.distinctBy { it.key }
+        com.karaokecast.data.Prefs.adoptLegacyKeys(ins.map { it.key to legacyKeyOf(it.info!!) }, outs.map { it.key to legacyKeyOf(it.info!!) })
+        generation++
+        _inputs.value = listOf(defaultIn) + ins
+        _outputs.value = listOf(defaultOut) + outs
     }
 
-    fun keyOf(d: AudioDeviceInfo) = "${d.type}|${addressOf(d)}|${d.productName}"
+    /**
+     * Saved settings are keyed by this, so it must survive unplugging. USB and wired devices are
+     * keyed by kind + name only: Android renumbers a USB adapter ("card=N") on every plug-in, and
+     * may even report it as a different USB type.
+     */
+    fun keyOf(d: AudioDeviceInfo): String = when (d.type) {
+        TYPE_USB_DEVICE, TYPE_USB_HEADSET, TYPE_USB_ACCESSORY -> "usb||${d.productName}"
+        TYPE_WIRED_HEADSET, TYPE_WIRED_HEADPHONES -> "wired||" // one jack, whether or not a mic was detected
+        else -> "${d.type}|${addressOf(d)}|${d.productName}"
+    }
+
+    /** Key format of v1.0, which included the (unstable) address. */
+    private fun legacyKeyOf(d: AudioDeviceInfo) = "${d.type}|${addressOf(d)}|${d.productName}"
 
     private fun addressOf(d: AudioDeviceInfo): String = if (android.os.Build.VERSION.SDK_INT >= 28) d.address.orEmpty() else ""
 
